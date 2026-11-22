@@ -63,7 +63,7 @@ export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({ stats, c
             </div>
             <div className="flex justify-between">
               <span>Sources:</span>
-              <span className="text-slate-300">USGS Japan, IATA AIDX, FAA NAS, SimpleFlying</span>
+              <span className="text-slate-300">FAA NAS, FlightAware, ICAO SIGMET, USGS, GDACS, NOAA, Sabre/Amadeus</span>
             </div>
             <div className="flex justify-between">
               <span>Frequency:</span>
@@ -97,8 +97,10 @@ export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({ stats, c
               </span>
             </div>
             <div className="flex justify-between">
-              <span>Severity Policy:</span>
-              <span className="text-white font-mono">Medium & High Only</span>
+              <span>Auto-Cleared (Normal):</span>
+              <span className="text-emerald-400 font-mono tabular-nums">
+                {stats.autoClearedNormalCount || 0} cleared
+              </span>
             </div>
           </div>
         </div>

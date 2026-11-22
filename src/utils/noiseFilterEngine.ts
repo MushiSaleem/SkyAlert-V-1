@@ -25,6 +25,12 @@ export function evaluateNewsNoiseFilter(
 
   // 1. Source Category and Hazard Weight
   switch (item.sourceCategory) {
+    case 'EARTHQUAKE_SEISMIC':
+      score += 48; // Major earthquakes triggering runway inspection ground stops
+      break;
+    case 'IATA_AIRLINE_OPS':
+      score += 44; // Global airspace corridor closures / fleet airworthiness directives
+      break;
     case 'VOLCANO_VAAC':
       score += 45; // Volcanic ash in cruise levels (engine glassing hazard)
       break;
@@ -65,11 +71,15 @@ export function evaluateNewsNoiseFilter(
     score += 8;
   }
 
-  // 4. Mega-Hub Airport Presence
-  const megaHubs = ['LHR', 'JFK', 'DXB', 'HND', 'SIN', 'FRA', 'CDG', 'HKG', 'LAX', 'AMS', 'ORD', 'DOH'];
+  // 4. Major World Hub Airport Presence
+  const megaHubs = [
+    'HND', 'NRT', 'KIX', 'LHR', 'JFK', 'EWR', 'DXB', 'SIN',
+    'FRA', 'CDG', 'HKG', 'LAX', 'AMS', 'ORD', 'DOH', 'ATL',
+    'DFW', 'SFO', 'MIA', 'ICN', 'IST', 'SYD', 'PEK', 'PVG'
+  ];
   const hasMegaHub = item.impactedAirports?.some((hub) => megaHubs.includes(hub.toUpperCase()));
   if (hasMegaHub) {
-    score += 10;
+    score += 14;
   }
 
   // Calculate Final Priority Score (0-100)

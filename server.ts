@@ -2,6 +2,7 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 
@@ -9,6 +10,7 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const CONFIG_STORAGE_PATH = path.join(__dirname, '.skyalert-config.json');
 
 process.on('uncaughtException', (err) => {
   console.error('[SkyAlert Server] Handled uncaughtException:', err);
@@ -82,6 +84,16 @@ interface IngestedNewsItem {
   primaryCorridors: string[];
   recommendedAction?: string;
   notamCode?: string;
+  // Disruption resolution state
+  status?: 'ACTIVE' | 'RESOLVED';
+  resolvedAt?: string;
+  resolutionNote?: string;
+  sourceFeedKey?: string;
+  autoResolved?: boolean;
+  // Cross-verification & live telemetry provenance
+  verificationStatus?: 'CROSS_VERIFIED' | 'OFFICIAL_PRIMARY' | 'MULTI_WIRE_CONFIRMED';
+  verifiedBy?: string[];
+  telemetrySource?: 'FLIGHTAWARE_LIVE' | 'HEADLINE_REPORTED' | 'ESTIMATED';
   // 3 Company Data-Protected Lines:
   teamsDispatch: TeamsDispatchReceipt;
   whatsAppDispatch?: WhatsAppDispatchReceipt;
@@ -142,6 +154,7 @@ interface SystemDaemonStats {
   lastWhatsAppDispatchStatus?: string;
   lastEmailDispatchTimestamp?: string;
   lastEmailDispatchStatus?: string;
+  autoClearedNormalCount?: number;
 }
 
 // --------------------------------------------------------------------------
@@ -164,55 +177,18 @@ interface TrackedIncidentState {
 }
 const trackedIncidents = new Map<string, TrackedIncidentState>();
 
-function getIncidentFingerprint(headline: string, category: string): string {
+function getIncidentFingerprint(headline: string, category: string, sourceFeedKey?: string): string {
+  if (sourceFeedKey) {
+    return `FEED_${sourceFeedKey.replace(/[^a-zA-Z0-9_:-]/g, '_').toUpperCase()}`;
+  }
   const norm = headline.toLowerCase();
-  if (
-    norm.includes('earthquake') ||
-    norm.includes('quake') ||
-    norm.includes('tsunami') ||
-    norm.includes('seismic') ||
-    norm.includes('noto') ||
-    norm.includes('miyako') ||
-    norm.includes('honmachi') ||
-    norm.includes('japan') ||
-    category === 'EARTHQUAKE_SEISMIC'
-  ) {
-    return 'INCIDENT_JAPAN_SEISMIC_AIRPORT_DISRUPTION';
-  }
-  if (
-    norm.includes('iata') ||
-    norm.includes('airspace information exchange') ||
-    norm.includes('aidx') ||
-    category === 'IATA_AIRLINE_OPS'
-  ) {
-    return 'INCIDENT_IATA_AIRSPACE_BULLETIN';
-  }
-  if (
-    norm.includes('airworthiness') ||
-    norm.includes('fleet ground') ||
-    norm.includes('engine inspection') ||
-    norm.includes('turbofan') ||
-    norm.includes('ead ')
-  ) {
-    return 'INCIDENT_AIRLINE_FLEET_GROUNDING';
-  }
-  if (norm.includes('volcan') || norm.includes('grimsv') || category === 'VOLCANO_VAAC') {
-    return 'INCIDENT_VOLCANO_NORTH_ATLANTIC';
-  }
-  if (norm.includes('typhoon') || norm.includes('hurricane') || norm.includes('cyclone') || norm.includes('helena') || norm.includes('kong-rey')) {
-    return 'INCIDENT_TROPICAL_CYCLONE_WEATHER';
-  }
-  if (norm.includes('solar') || norm.includes('geomagnetic') || norm.includes('g5')) {
-    return 'INCIDENT_SPACE_WEATHER_POLAR';
-  }
-  if (norm.includes('sita') || norm.includes('dns') || norm.includes('dcs') || norm.includes('outage') || norm.includes('cable cut')) {
-    return 'INCIDENT_GLOBAL_IT_OUTAGE';
-  }
-  if (norm.includes('middle east') || norm.includes('buffer route') || norm.includes('airspace closure')) {
-    return 'INCIDENT_AIRSPACE_RESTRICTION_GULF';
-  }
-  const clean = norm.replace(/[^a-z0-9]/g, ' ').split(/\s+/).filter((w) => w.length > 3).slice(0, 3).sort().join('_');
-  return `INCIDENT_${category}_${clean || 'ALERT'}`;
+  const clean = norm
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !['the', 'and', 'for', 'with', 'from', 'into', 'near', 'alert', 'advisory', 'update', 'bulletin'].includes(w))
+    .slice(0, 6)
+    .join('_');
+  return `INCIDENT_${category}_${clean || 'ALERT'}`.toUpperCase();
 }
 
 // --------------------------------------------------------------------------
@@ -262,26 +238,37 @@ function evaluateNewsNoiseFilter(
   const minSeverity = config?.minSeverity || 'MEDIUM';
   const minFlightImpact = config?.minFlightImpact ?? 40;
 
+  // If deterministic classifier already tagged this as LOW (e.g. PR award, routine curfew, or noise), preserve LOW
+  if (item.severity === 'LOW' || (item.priorityScore !== undefined && item.priorityScore <= 25)) {
+    const lowScore = Math.min(25, Math.max(5, item.priorityScore ?? 12));
+    return {
+      allowBroadcast: false,
+      severity: 'LOW' as AlertSeverity,
+      priorityScore: lowScore,
+      reason: `DROPPED AS NON-DISRUPTION / LOW NOISE: Priority score ${lowScore}/100. Routine bulletin, non-operational press item, or negligible impact quarantined automatically.`,
+    };
+  }
+
   let score = 0;
 
   switch (item.sourceCategory) {
-    case 'EARTHQUAKE_SEISMIC':
-      score += 48;
-      break;
-    case 'IATA_AIRLINE_OPS':
+    case 'VOLCANO_VAAC':
       score += 44;
       break;
-    case 'VOLCANO_VAAC':
-      score += 45;
+    case 'EARTHQUAKE_SEISMIC':
+      score += 40;
       break;
     case 'INFRASTRUCTURE':
-      score += 42;
-      break;
-    case 'METEOROLOGY':
-      score += 34;
+      score += 36;
       break;
     case 'NOTAM':
-      score += 36;
+      score += 34;
+      break;
+    case 'METEOROLOGY':
+      score += 30;
+      break;
+    case 'IATA_AIRLINE_OPS':
+      score += 28;
       break;
     case 'NEWS_WIRE':
     default:
@@ -291,36 +278,42 @@ function evaluateNewsNoiseFilter(
 
   const totalFlightsImpacted = (item.estimatedDelayedFlights || 0) + (item.estimatedCancelledFlights || 0);
   if (totalFlightsImpacted >= 1000) {
-    score += 35;
-  } else if (totalFlightsImpacted >= 300) {
+    score += 36;
+  } else if (totalFlightsImpacted >= 350) {
     score += 28;
-  } else if (totalFlightsImpacted >= 100) {
+  } else if (totalFlightsImpacted >= 120) {
     score += 20;
   } else if (totalFlightsImpacted >= 40) {
     score += 12;
   } else {
-    score += 4;
+    score += 3;
   }
 
   const firCount = item.impactedFIRs?.length || 0;
   if (firCount >= 3) {
-    score += 15;
+    score += 12;
   } else if (firCount >= 1) {
-    score += 8;
+    score += 6;
   }
 
-  const megaHubs = ['HND', 'NRT', 'KIX', 'LHR', 'JFK', 'DXB', 'SIN', 'FRA', 'CDG', 'HKG', 'LAX', 'AMS', 'ORD', 'DOH'];
+  const megaHubs = [
+    'HND', 'NRT', 'KIX', 'LHR', 'JFK', 'EWR', 'DXB', 'SIN',
+    'FRA', 'CDG', 'HKG', 'LAX', 'AMS', 'ORD', 'DOH', 'ATL',
+    'DFW', 'SFO', 'MIA', 'ICN', 'IST', 'SYD', 'PEK', 'PVG',
+    'SEA', 'DEN', 'MSP', 'IAH', 'MCO', 'BOS', 'ZRH', 'MAD',
+    'TPE', 'BKK', 'DEL', 'BOM', 'YYZ', 'GRU', 'POM'
+  ];
   const hasMegaHub = item.impactedAirports?.some((hub) => megaHubs.includes(hub.toUpperCase()));
   if (hasMegaHub) {
-    score += 10;
+    score += 12;
   }
 
   const finalScore = Math.min(100, Math.max(5, score));
 
   let calculatedSeverity: AlertSeverity = 'LOW';
-  if (finalScore >= 80) {
+  if (finalScore >= 82) {
     calculatedSeverity = 'CRITICAL';
-  } else if (finalScore >= 62) {
+  } else if (finalScore >= 64) {
     calculatedSeverity = 'HIGH';
   } else if (finalScore >= 45) {
     calculatedSeverity = 'MEDIUM';
@@ -338,15 +331,18 @@ function evaluateNewsNoiseFilter(
   const minSeverityRank = severityRank[minSeverity];
   const currentSeverityRank = severityRank[calculatedSeverity];
 
-  const passesFlightThreshold = totalFlightsImpacted >= minFlightImpact;
+  const isCriticalHazardOverride =
+    (item.sourceCategory === 'VOLCANO_VAAC' && calculatedSeverity !== 'LOW') ||
+    (item.sourceCategory === 'EARTHQUAKE_SEISMIC' && (calculatedSeverity === 'CRITICAL' || calculatedSeverity === 'HIGH'));
+  const passesFlightThreshold = totalFlightsImpacted >= minFlightImpact || isCriticalHazardOverride;
   const passesSeverityThreshold = currentSeverityRank >= minSeverityRank && calculatedSeverity !== 'LOW';
 
   if (!passesSeverityThreshold || !passesFlightThreshold) {
     let reason = '';
     if (calculatedSeverity === 'LOW') {
-      reason = `DROPPED AS LOW NOISE: Priority score ${finalScore}/100. Routine local delay or isolated ground friction does not qualify for MS Teams broadcast.`;
+      reason = `DROPPED AS LOW NOISE: Priority score ${finalScore}/100. Routine local delay or isolated ground friction does not qualify for broadcast.`;
     } else if (!passesFlightThreshold) {
-      reason = `DROPPED AS LOW NOISE: Affected flight volume (${totalFlightsImpacted} flights) is below minimum threshold (${minFlightImpact} flights). Dropped to eliminate channel noise.`;
+      reason = `DROPPED AS LOW NOISE: Affected flight volume (${totalFlightsImpacted} flights) is below minimum threshold (${minFlightImpact} flights).`;
     } else {
       reason = `SUPPRESSED: Severity ${calculatedSeverity} is below configured minimum (${minSeverity}).`;
     }
@@ -363,410 +359,21 @@ function evaluateNewsNoiseFilter(
     allowBroadcast: true,
     severity: calculatedSeverity,
     priorityScore: finalScore,
-    reason: `QUALIFIED FOR MS TEAMS BROADCAST: ${calculatedSeverity} priority with disruption score ${finalScore}/100. ~${totalFlightsImpacted.toLocaleString()} flights impacted across ${item.impactedAirports?.join(', ') || 'multiple hubs'}.`,
+    reason: `QUALIFIED FOR BROADCAST: ${calculatedSeverity} priority with disruption score ${finalScore}/100. ~${totalFlightsImpacted.toLocaleString()} flights impacted across ${item.impactedAirports?.join(', ') || 'affected hubs'}.`,
   };
 }
 
 // --------------------------------------------------------------------------
-// SEED NEWS STREAM
+// LIVE NEWS STREAM & CONFIG PERSISTENCE (ZERO MOCK DATA)
 // --------------------------------------------------------------------------
 
-const INITIAL_NEWS_ITEMS: IngestedNewsItem[] = [
-  {
-    id: 'WIRE-2026-CRIT-JAPAN-001',
-    headline: 'M7.1 Major Earthquake Strikes Coastal Japan: Runway Cracks & Emergency Ground Stops at Tokyo Haneda (HND) & Narita (NRT)',
-    summary: 'Japan Civil Aviation Bureau (JCAB) and JMA issue emergency NOTAM suspending departures at Haneda (HND), Narita (NRT), Sendai (SDJ), and Niigata (KIJ) for emergency seismic runway inspections. All Nippon Airways (ANA) and Japan Airlines (JAL) ground 240+ flights; shinkansen bullet trains severed.',
-    source: 'Japan Civil Aviation Bureau (JCAB) & JMA Seismological Center',
-    sourceCategory: 'EARTHQUAKE_SEISMIC',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 7).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 6).toISOString(),
-    evaluated: true,
-    priorityScore: 98,
-    severity: 'CRITICAL',
-    isFilteredOut: false,
-    filterReason: 'QUALIFIED FOR BROADCAST: Critical seismic event closes runways at primary Asia-Pacific mega-hubs. Over 1,850 international and domestic flights halted across Tokyo FIR.',
-    estimatedDelayedFlights: 1850,
-    estimatedCancelledFlights: 420,
-    avgDelayMinutes: 210,
-    impactedAirports: ['HND', 'NRT', 'SDJ', 'KIX', 'KIJ', 'FUK'],
-    impactedFIRs: ['RJTD Tokyo Oceanic & Domestic', 'RPHI Manila', 'RCAA Taipei'],
-    primaryCorridors: ['Transpacific (PACOTS)', 'Japan Domestic Trunk Airways', 'Tokyo-Europe Polar Route'],
-    recommendedAction: 'Execute urgent seismic airport recovery protocol. Divert airborne long-hauls to Osaka Kansai (KIX) or Seoul Incheon (ICN). Suspend departures pending runway laser scanning.',
-    notamCode: 'NOTAM RJTD A0891/26 JCAB EMERGENCY RUNWAY INSPECTION GROUND STOP',
-    incidentFingerprint: 'INCIDENT_JAPAN_SEISMIC_AIRPORT_DISRUPTION',
-    hasSeverityChanged: true,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 5).toISOString(),
-      httpStatus: 200,
-      responseDetail: 'HTTP 200 OK - Critical Japan Earthquake Alert delivered to MS Teams Channel',
-      payloadSize: 2680,
-    },
-    whatsAppDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 5).toISOString(),
-      method: 'OPENWA',
-      responseDetail: 'Delivered via OpenWA Protected WhatsApp Line',
-    },
-    emailDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 5).toISOString(),
-      recipients: ['ops-crisis@company-lines.aero'],
-      responseDetail: 'SMTP 250 OK - Alert pushed to operations crisis line',
-      subject: '[SkyAlert CRITICAL] M7.1 Major Earthquake Strikes Coastal Japan: Runway Cracks at HND & NRT (~1,850 flights)',
-    },
-  },
-  {
-    id: 'WIRE-2026-HIGH-IATA-002',
-    headline: 'IATA Issues Emergency Global Airspace Disruption Notice: International Conflict Corridors Force Wide Rerouting',
-    summary: 'IATA Airspace Information Exchange (AIDX) warns of 90-minute transcontinental delay ripple affecting 530 flights across 28 global carriers due to closed high-altitude airway corridors. Airlines required to carry mandatory contingency reserve fuel.',
-    source: 'IATA Airspace Information Exchange & Operations Directorate',
-    sourceCategory: 'IATA_AIRLINE_OPS',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 22).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 20).toISOString(),
-    evaluated: true,
-    priorityScore: 85,
-    severity: 'HIGH',
-    isFilteredOut: false,
-    filterReason: 'QUALIFIED FOR BROADCAST: High-priority global airspace bulletin issued by IATA. Affects 940 long-haul flights across key transcontinental trunk routes.',
-    estimatedDelayedFlights: 940,
-    estimatedCancelledFlights: 210,
-    avgDelayMinutes: 115,
-    impactedAirports: ['DXB', 'LHR', 'SIN', 'FRA', 'CDG'],
-    impactedFIRs: ['Global Network Airways', 'Eurocontrol Central', 'ICAO MID'],
-    primaryCorridors: ['Europe <-> Asia Southern Corridor', 'Transcontinental Airways'],
-    recommendedAction: 'Adhere to IATA Airspace Information Exchange reroute directives. File +60 minute buffer reserves.',
-    notamCode: 'NOTAM IATA-AIDX-0422/26 GLOBAL CORRIDOR CLOSURE',
-    incidentFingerprint: 'INCIDENT_IATA_AIRSPACE_BULLETIN',
-    hasSeverityChanged: true,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 19).toISOString(),
-      httpStatus: 200,
-      responseDetail: 'HTTP 200 OK - Card posted to #flight-ops-urgent',
-      payloadSize: 2420,
-    },
-    whatsAppDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 19).toISOString(),
-      method: 'OPENWA',
-      responseDetail: 'Delivered via OpenWA Protected WhatsApp Line',
-    },
-    emailDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 19).toISOString(),
-      recipients: ['ops-crisis@company-lines.aero'],
-      responseDetail: 'SMTP 250 OK - Alert pushed to operations crisis line',
-      subject: '[SkyAlert HIGH] IATA Emergency Airspace Disruption Notice (~940 flights)',
-    },
-  },
-  {
-    id: 'WIRE-2026-HIGH-FLEET-003',
-    headline: 'Global Airline Fleet Ground Stop: Emergency Airworthiness Directive Suspends 110 Long-Haul Widebody Operations',
-    summary: 'FAA, EASA, and IATA issue coordinated safety directive grounding twin-aisle aircraft for emergency engine pylon and turbine inspections, impacting transatlantic and transpacific schedules.',
-    source: 'FAA ATCSCC & SimpleFlying Operations Wire',
-    sourceCategory: 'INFRASTRUCTURE',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 45).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 43).toISOString(),
-    evaluated: true,
-    priorityScore: 88,
-    severity: 'HIGH',
-    isFilteredOut: false,
-    filterReason: 'QUALIFIED FOR BROADCAST: Severe fleet-wide airworthiness ground stop. Affects 1,120 flights across major international flag carriers.',
-    estimatedDelayedFlights: 1120,
-    estimatedCancelledFlights: 360,
-    avgDelayMinutes: 140,
-    impactedAirports: ['ORD', 'LHR', 'FRA', 'DFW', 'JFK'],
-    impactedFIRs: ['FAA Command Center', 'Eurocontrol NMOC'],
-    primaryCorridors: ['Transatlantic Trunk Routes', 'US Domestic Widebody Network'],
-    recommendedAction: 'Pull affected aircraft registrations for mandatory hangar inspections. Activate reserve fleet capacity.',
-    notamCode: 'FAA-EAD-2026-092-ENG TURBINE INSPECTION GROUND STOP',
-    incidentFingerprint: 'INCIDENT_AIRLINE_FLEET_GROUNDING',
-    hasSeverityChanged: true,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 42).toISOString(),
-      httpStatus: 200,
-      responseDetail: 'HTTP 200 OK - Posted to Teams',
-      payloadSize: 2510,
-    },
-    whatsAppDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 42).toISOString(),
-      method: 'OPENWA',
-      responseDetail: 'Delivered via OpenWA Protected WhatsApp Line',
-    },
-    emailDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 42).toISOString(),
-      recipients: ['ops-crisis@company-lines.aero'],
-      responseDetail: 'SMTP 250 OK - Alert pushed to operations crisis line',
-      subject: '[SkyAlert HIGH] Global Airline Fleet Ground Stop: Emergency Airworthiness Directive (~1,120 flights)',
-    },
-  },
-  {
-    id: 'WIRE-2026-CRIT-004',
-    headline: 'Explosive Sub-Glacial Volcanic Eruption Ejects Ash to FL380 Across North Atlantic Tracks',
-    summary: 'High-density silica ash plume drifting directly into the Organized Track System (OTS) oceanic entry gates. Shanwick (EGGX) and Reykjavik (BIRD) have issued emergency NOTAM closing NAT Tracks Charlie through Foxtrot.',
-    source: 'ICAO VAAC London & Eurocontrol NMOC',
-    sourceCategory: 'VOLCANO_VAAC',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 60).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 58).toISOString(),
-    evaluated: true,
-    priorityScore: 96,
-    severity: 'CRITICAL',
-    isFilteredOut: false,
-    filterReason: 'QUALIFIED FOR BROADCAST: Severe jet engine safety hazard closes North Atlantic Tracks. Affects over 1,400 intercontinental flights across 4 oceanic FIRs.',
-    estimatedDelayedFlights: 1420,
-    estimatedCancelledFlights: 310,
-    avgDelayMinutes: 240,
-    impactedAirports: ['LHR', 'JFK', 'BOS', 'KEF', 'CDG', 'FRA', 'YYZ'],
-    impactedFIRs: ['EGGX Shanwick', 'BIRD Reykjavik', 'CZQX Gander', 'KZNY New York Oceanic'],
-    primaryCorridors: ['North Atlantic Tracks (NAT)', 'Europe <-> North America East Coast'],
-    recommendedAction: 'Mandatory tactical reroute via southern tracks (TNK/SLO) or 12-hour oceanic departure holds. Dispatchers must plan +4,200kg contingency fuel.',
-    notamCode: 'NOTAM A0492/26 VAAC LONDON / SHANWICK NAT VOLMET RED',
-    incidentFingerprint: 'INCIDENT_VOLCANO_NORTH_ATLANTIC',
-    hasSeverityChanged: true,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 57).toISOString(),
-      httpStatus: 200,
-      responseDetail: 'HTTP 200 OK - Adaptive Card delivered to MS Teams Channel',
-      payloadSize: 2480,
-    },
-    whatsAppDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 57).toISOString(),
-      method: 'OPENWA',
-      responseDetail: 'Delivered via OpenWA Protected WhatsApp Line',
-    },
-    emailDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 57).toISOString(),
-      recipients: ['ops-crisis@company-lines.aero'],
-      responseDetail: 'SMTP 250 OK - Alert pushed to operations crisis line',
-      subject: '[SkyAlert CRITICAL] Explosive Sub-Glacial Volcanic Eruption Ejects Ash to FL380 (~1,420 flights)',
-    },
-  },
-  {
-    id: 'WIRE-2026-HIGH-003',
-    headline: 'Category 5 Super Typhoon "Kong-rey" Forces Ground Stops Across Tokyo and Taipei Airspace',
-    summary: 'Central pressure 915 hPa with sustained gusts of 165 knots. Tokyo Narita (NRT), Tokyo Haneda (HND), and Taipei Taoyuan (TPE) enforce mandatory ramp tie-downs and divert all inbound widebody flights.',
-    source: 'Japan Meteorological Agency & JTWC Pearl Harbor',
-    sourceCategory: 'METEOROLOGY',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 110).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 109).toISOString(),
-    evaluated: true,
-    priorityScore: 78,
-    severity: 'HIGH',
-    isFilteredOut: false,
-    filterReason: 'QUALIFIED FOR BROADCAST: Severe typhoon imposes multi-airport ground stops across key Asia-Pacific hubs affecting 890 flights.',
-    estimatedDelayedFlights: 890,
-    estimatedCancelledFlights: 420,
-    avgDelayMinutes: 160,
-    impactedAirports: ['HND', 'NRT', 'TPE', 'OKA', 'FUK', 'KIX'],
-    impactedFIRs: ['RPHI Manila', 'RCAA Taipei', 'RJTD Tokyo'],
-    primaryCorridors: ['Trans-Pacific (PACOTS)', 'Southeast Asia <-> Japan/North America'],
-    recommendedAction: 'Implement Pacific alternate routings north of Kamchatka or divert to Seoul Incheon (ICN) and Hong Kong (HKG).',
-    notamCode: 'NOTAM RCAA/RJTD TYPHOON GROUND STOP 11/07',
-    incidentFingerprint: 'INCIDENT_TROPICAL_CYCLONE_WEATHER',
-    hasSeverityChanged: true,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 108).toISOString(),
-      httpStatus: 200,
-      responseDetail: 'HTTP 200 OK - Posted to Teams',
-      payloadSize: 2390,
-    },
-    whatsAppDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 108).toISOString(),
-      method: 'OPENWA',
-      responseDetail: 'Delivered via OpenWA Protected WhatsApp Line',
-    },
-    emailDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 108).toISOString(),
-      recipients: ['ops-crisis@company-lines.aero'],
-      responseDetail: 'SMTP 250 OK - Alert pushed to operations crisis line',
-      subject: '[SkyAlert HIGH] Category 5 Super Typhoon "Kong-rey" Forces Ground Stops (~890 flights)',
-    },
-  },
-  {
-    id: 'WIRE-2026-MED-004',
-    headline: 'Middle East Regional Airspace Tactical Buffer Creates 75-Minute Flight Slot Bottlenecks',
-    summary: 'Civil aviation authorities have declared a 120nm corridor buffer zone along Gulf transit airways. Traffic funneled into single waypoint bottleneck causes cascading delay ripple for 310 international flights.',
-    source: 'ICAO Middle East Regional Office (MID)',
-    sourceCategory: 'NOTAM',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 185).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 184).toISOString(),
-    evaluated: true,
-    priorityScore: 56,
-    severity: 'MEDIUM',
-    isFilteredOut: false,
-    filterReason: 'QUALIFIED FOR BROADCAST: Medium alert. Cross-border tactical restriction funnels transit airways, causing secondary delays for 310 long-haul flights.',
-    estimatedDelayedFlights: 310,
-    estimatedCancelledFlights: 18,
-    avgDelayMinutes: 75,
-    impactedAirports: ['DXB', 'DOH', 'AUH', 'BAH', 'KWI'],
-    impactedFIRs: ['OBBB Bahrain', 'OKAC Kuwait', 'OEJD Jeddah'],
-    primaryCorridors: ['Europe <-> Southeast Asia / Australasia Kangaroo Route'],
-    recommendedAction: 'File alternative flight plans via Saudi Southern transit routes. Expect en-route speed adjustments and 40nm spacing.',
-    notamCode: 'NOTAM OBBB A0311/26 AIRSPACE RESTRICTION AIRWAY UP559',
-    incidentFingerprint: 'INCIDENT_AIRSPACE_RESTRICTION_GULF',
-    hasSeverityChanged: true,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 183).toISOString(),
-      httpStatus: 200,
-      responseDetail: 'HTTP 200 OK - Posted to Teams',
-      payloadSize: 2150,
-    },
-    whatsAppDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 183).toISOString(),
-      method: 'OPENWA',
-      responseDetail: 'Delivered via OpenWA Protected WhatsApp Line',
-    },
-    emailDispatch: {
-      dispatched: true,
-      timestamp: new Date(Date.now() - 1000 * 60 * 183).toISOString(),
-      recipients: ['ops-crisis@company-lines.aero'],
-      responseDetail: 'SMTP 250 OK - Alert pushed to operations crisis line',
-      subject: '[SkyAlert MEDIUM] Middle East Regional Airspace Tactical Buffer (~310 flights)',
-    },
-  },
-  {
-    id: 'WIRE-2026-NOISE-005',
-    headline: 'Baggage Conveyor Belt Jam at Terminal 3 Gate 12, Manchester (MAN)',
-    summary: 'Mechanical motor jam on carousel #4 delayed luggage loading of single domestic shuttle flight to Dublin by 18 minutes.',
-    source: 'Station Ground Ops Log (MAN-GND)',
-    sourceCategory: 'NEWS_WIRE',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 30).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 29).toISOString(),
-    evaluated: true,
-    priorityScore: 16,
-    severity: 'LOW',
-    isFilteredOut: true,
-    filterReason: 'DROPPED AS LOW NOISE: Priority score 16/100 (below 45 cutoff). Isolated terminal equipment hiccup affecting only 1 flight; strictly dropped from company broadcast lines.',
-    estimatedDelayedFlights: 1,
-    estimatedCancelledFlights: 0,
-    avgDelayMinutes: 18,
-    impactedAirports: ['MAN'],
-    impactedFIRs: ['EGTT London Local Station'],
-    primaryCorridors: ['MAN-DUB Shuttle'],
-    recommendedAction: 'Local ground handler maintenance.',
-    incidentFingerprint: 'INCIDENT_LOCAL_MANCHESTER_BAGGAGE',
-    hasSeverityChanged: false,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Low-level noise filtered out before MS Teams dispatch.',
-    },
-    whatsAppDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Low-level noise filtered out before WhatsApp dispatch.',
-    },
-    emailDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Low-level noise filtered out before Email dispatch.',
-    },
-  },
-  {
-    id: 'WIRE-2026-NOISE-006',
-    headline: 'Aircraft Pushback Tug Hydraulic Fluid Drip at Remote Stand 41, Denver (DEN)',
-    summary: 'Ramp vehicle required maintenance swap after minor fluid leak. Flight UA512 to Salt Lake City experienced a 12-minute gate hold.',
-    source: 'Airport Ramp Operations VHF Log',
-    sourceCategory: 'NEWS_WIRE',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 75).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 60 * 74).toISOString(),
-    evaluated: true,
-    priorityScore: 18,
-    severity: 'LOW',
-    isFilteredOut: true,
-    filterReason: 'DROPPED AS LOW NOISE: Score 18/100. Routine ramp maintenance item with zero global airspace contagion. Dropped to preserve company lines.',
-    estimatedDelayedFlights: 1,
-    estimatedCancelledFlights: 0,
-    avgDelayMinutes: 12,
-    impactedAirports: ['DEN'],
-    impactedFIRs: ['KZDV Denver'],
-    primaryCorridors: ['DEN-SLC'],
-    recommendedAction: 'Swap ground vehicle and resume pushback.',
-    incidentFingerprint: 'INCIDENT_LOCAL_DENVER_RAMP',
-    hasSeverityChanged: false,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Low-level noise filtered out before MS Teams dispatch.',
-    },
-    whatsAppDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Low-level noise filtered out before WhatsApp dispatch.',
-    },
-    emailDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Low-level noise filtered out before Email dispatch.',
-    },
-  },
-  {
-    id: 'WIRE-2026-NOISE-007',
-    headline: 'Light Intermittent Rain Showers with Unlimited Visibility Reported at Lyon (LYS)',
-    summary: 'Intermittent drizzle at Lyon-Saint Exupéry. Ceiling 8,000ft, visibility 10+ km. All runways operating on schedule without IFR flow restrictions.',
-    source: 'Meteo France Aviation METAR',
-    sourceCategory: 'METEOROLOGY',
-    publishedAt: new Date(Date.now() - 1000 * 60 * 140).toISOString(),
-    ingestedAt: new Date(Date.now() - 1000 * 139).toISOString(),
-    evaluated: true,
-    priorityScore: 12,
-    severity: 'LOW',
-    isFilteredOut: true,
-    filterReason: 'DROPPED AS LOW NOISE: Standard VFR weather conditions. 0 flights delayed. Dropped from company broadcast lines.',
-    estimatedDelayedFlights: 0,
-    estimatedCancelledFlights: 0,
-    avgDelayMinutes: 0,
-    impactedAirports: ['LYS'],
-    impactedFIRs: ['LFMM Marseille'],
-    primaryCorridors: ['Domestic French Feeder'],
-    recommendedAction: 'Standard routine operations.',
-    incidentFingerprint: 'INCIDENT_LOCAL_LYON_WEATHER',
-    hasSeverityChanged: false,
-    isDuplicateDropped: false,
-    teamsDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Weather within normal operational parameters.',
-    },
-    whatsAppDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Weather within normal operational parameters.',
-    },
-    emailDispatch: {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Weather within normal operational parameters.',
-    },
-  },
-];
+const INITIAL_NEWS_ITEMS: IngestedNewsItem[] = [];
 
-// Initialize tracked incidents map
-for (const it of INITIAL_NEWS_ITEMS) {
-  if (it.incidentFingerprint) {
-    trackedIncidents.set(it.incidentFingerprint, {
-      fingerprint: it.incidentFingerprint,
-      lastSeverity: it.severity,
-      lastNotifiedAt: it.ingestedAt,
-      count: 1,
-    });
-  }
-}
+let newsItems: IngestedNewsItem[] = [];
+let autoClearedNormalCount = 0;
+const clearedIncidentHistory = new Map<string, { resolvedAtMs: number; publishedAt?: string }>();
 
-let newsItems: IngestedNewsItem[] = [...INITIAL_NEWS_ITEMS];
-
-let daemonConfig: SystemDaemonConfig = {
+const DEFAULT_DAEMON_CONFIG: SystemDaemonConfig = {
   // Line 1: MS Teams Protected Line
   teamsEnabled: true,
   msTeamsWebhookUrl: '',
@@ -796,9 +403,32 @@ let daemonConfig: SystemDaemonConfig = {
   pollingIntervalSeconds: 20,
   minSeverity: 'MEDIUM',
   minFlightImpact: 40,
-  soundAlertEnabled: true,
+  soundAlertEnabled: false,
   dedupEnabled: true,
 };
+
+function loadSavedConfig(): SystemDaemonConfig {
+  try {
+    if (fs.existsSync(CONFIG_STORAGE_PATH)) {
+      const raw = fs.readFileSync(CONFIG_STORAGE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw);
+      return { ...DEFAULT_DAEMON_CONFIG, ...parsed };
+    }
+  } catch (err) {
+    console.warn('[SkyAlert] Could not load saved config, using defaults:', err);
+  }
+  return { ...DEFAULT_DAEMON_CONFIG };
+}
+
+function persistDaemonConfig(cfg: SystemDaemonConfig) {
+  try {
+    fs.writeFileSync(CONFIG_STORAGE_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
+  } catch (err) {
+    logErrorOnce('CONFIG_SAVE_ERR', `Unable to persist config file: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+let daemonConfig: SystemDaemonConfig = loadSavedConfig();
 
 const startTime = Date.now();
 const sseClients = new Set<Response>();
@@ -872,6 +502,7 @@ function calculateDaemonStats(): SystemDaemonStats {
     lastWhatsAppDispatchStatus,
     lastEmailDispatchTimestamp,
     lastEmailDispatchStatus,
+    autoClearedNormalCount,
   };
 }
 
@@ -1054,19 +685,29 @@ async function dispatchToEmailChannel(
 }
 
 function broadcastSSE(eventType: string, data: unknown) {
-  const payload = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const client of Array.from(sseClients)) {
-    try {
-      if (client.writableEnded || client.destroyed) {
+  try {
+    const rawJson = JSON.stringify(data);
+    const sseDataBlock = rawJson
+      .split('\n')
+      .map((line) => `data: ${line}`)
+      .join('\n');
+    const payload = `event: ${eventType}\n${sseDataBlock}\n\n`;
+
+    for (const client of Array.from(sseClients)) {
+      try {
+        if (client.writableEnded || client.destroyed) {
+          sseClients.delete(client);
+        } else {
+          client.write(payload, (err) => {
+            if (err) sseClients.delete(client);
+          });
+        }
+      } catch {
         sseClients.delete(client);
-      } else {
-        client.write(payload, (err) => {
-          if (err) sseClients.delete(client);
-        });
       }
-    } catch {
-      sseClients.delete(client);
     }
+  } catch (err) {
+    console.error('broadcastSSE error:', err);
   }
 }
 
@@ -1142,14 +783,392 @@ interface NewsEvaluationResult {
   notamCode: string;
 }
 
+const MAJOR_AIRPORT_CODES = new Set([
+  'HND', 'NRT', 'KIX', 'ITM', 'NGO', 'FUK', 'CTS', 'SDJ', 'KIJ', 'OKA',
+  'ORD', 'ATL', 'DFW', 'DEN', 'LAX', 'SFO', 'SEA', 'JFK', 'EWR', 'LGA',
+  'BOS', 'MIA', 'MCO', 'IAD', 'IAH', 'MSP', 'DTW', 'PHX', 'LAS', 'CLT',
+  'PHL', 'BWI', 'DCA', 'SAN', 'SLC', 'PDX', 'HNL', 'ANC', 'SNA', 'TPA',
+  'LHR', 'LGW', 'STN', 'EDI', 'GLA', 'CDG', 'ORY', 'NCE', 'AMS', 'BRU', 'CRL', 'LGG',
+  'FRA', 'MUC', 'BER', 'DUS', 'HAM', 'IST', 'MAD', 'BCN', 'LIS',
+  'FCO', 'MXP', 'LIN', 'ZRH', 'GVA', 'VIE', 'DUB', 'MAN', 'KEF', 'CPH', 'OSL', 'ARN', 'HEL', 'WAW', 'PRG', 'ATH',
+  'DXB', 'DOH', 'AUH', 'RUH', 'JED', 'TLV', 'AMM', 'CAI',
+  'SIN', 'HKG', 'TPE', 'KHH', 'ICN', 'GMP', 'PVG', 'PEK', 'PKX', 'CAN',
+  'BKK', 'KUL', 'MNL', 'CGK', 'DPS', 'SGN', 'HAN', 'DEL', 'BOM', 'BLR',
+  'SYD', 'MEL', 'BNE', 'PER', 'AKL', 'POM', 'HIR', 'NAN',
+  'YYZ', 'YVR', 'YUL', 'YYC', 'MEX', 'GRU', 'GIG', 'BOG', 'SCL', 'LIM', 'EZE', 'JNB', 'CPT'
+]);
+
+function extractIataCodesFromText(text: string): string[] {
+  const matches = text.match(/\b[A-Z]{3}\b/g) || [];
+  const found: string[] = [];
+  for (const code of matches) {
+    if (MAJOR_AIRPORT_CODES.has(code) && !found.includes(code)) {
+      found.push(code);
+    }
+  }
+  const lower = text.toLowerCase();
+  const airportNameHints: Array<[string, string]> = [
+    ['montreal', 'YUL'],
+    ['trudeau', 'YUL'],
+    ['toronto', 'YYZ'],
+    ['pearson', 'YYZ'],
+    ["o'hare", 'ORD'],
+    ['ohare', 'ORD'],
+    ['chicago', 'ORD'],
+    ['atlanta', 'ATL'],
+    ['newark', 'EWR'],
+    ['laguardia', 'LGA'],
+    ['kennedy', 'JFK'],
+    ['heathrow', 'LHR'],
+    ['gatwick', 'LGW'],
+    ['frankfurt', 'FRA'],
+    ['schiphol', 'AMS'],
+    ['haneda', 'HND'],
+    ['narita', 'NRT'],
+    ['kansai', 'KIX'],
+    ['hong kong', 'HKG'],
+    ['changi', 'SIN'],
+    ['dubai', 'DXB'],
+    ['doha', 'DOH'],
+    ['midwest', 'MSP'],
+    ['minnesota', 'MSP'],
+    ['minneapolis', 'MSP'],
+    ['detroit', 'DTW'],
+    ['dallas', 'DFW'],
+    ['houston', 'IAH'],
+    ['denver', 'DEN'],
+    ['san francisco', 'SFO'],
+    ['los angeles', 'LAX'],
+    ['seattle', 'SEA'],
+    ['miami', 'MIA'],
+    ['orlando', 'MCO'],
+    ['boston', 'BOS'],
+    ['phoenix', 'PHX'],
+    ['charlotte', 'CLT'],
+    ['philadelphia', 'PHL'],
+    ['las vegas', 'LAS'],
+    ['brussels', 'BRU'],
+    ['zaventem', 'BRU'],
+    ['belgium', 'BRU'],
+    ['belgian', 'BRU'],
+    ['skeyes', 'BRU'],
+    ['charleroi', 'CRL'],
+    ['paris', 'CDG'],
+    ['orly', 'ORY'],
+    ['munich', 'MUC'],
+    ['berlin', 'BER'],
+    ['amsterdam', 'AMS'],
+    ['rome', 'FCO'],
+    ['fiumicino', 'FCO'],
+    ['milan', 'MXP'],
+    ['madrid', 'MAD'],
+    ['barcelona', 'BCN'],
+    ['lisbon', 'LIS'],
+    ['athens', 'ATH'],
+    ['dublin', 'DUB'],
+    ['zurich', 'ZRH'],
+    ['vienna', 'VIE'],
+    ['london', 'LHR'],
+    ['stansted', 'STN'],
+    ['edinburgh', 'EDI'],
+    ['glasgow', 'GLA'],
+  ];
+  for (const [kw, code] of airportNameHints) {
+    if (lower.includes(kw) && !found.includes(code)) {
+      found.push(code);
+    }
+  }
+  if (lower.includes('midwest')) {
+    for (const hub of ['MSP', 'ORD', 'MDW', 'DTW']) {
+      if (!found.includes(hub)) found.push(hub);
+    }
+  }
+  if (lower.includes('belgium') || lower.includes('belgian') || lower.includes('skeyes')) {
+    for (const hub of ['BRU', 'CRL']) {
+      if (!found.includes(hub)) found.push(hub);
+    }
+  }
+  return found.slice(0, 6);
+}
+
+function isNonDisruptionArticle(text: string): boolean {
+  const lower = text.toLowerCase();
+
+  // Explicitly detect active severe aviation disruptions first — if none present and PR/climate noise is present, reject
+  const hasHardOperationalClosure =
+    lower.includes('ground stop') ||
+    lower.includes('ground delay program') ||
+    lower.includes('national stop') ||
+    lower.includes('flights halted') ||
+    lower.includes('flights grounded') ||
+    lower.includes('air traffic control') ||
+    lower.includes('telecommunications outage') ||
+    lower.includes('runway closed') ||
+    lower.includes('airport closure') ||
+    lower.includes('airport closed') ||
+    lower.includes('airspace closed') ||
+    lower.includes('airspace closure') ||
+    lower.includes('flights suspended') ||
+    lower.includes('operations suspended') ||
+    lower.includes('volcanic ash advisory') ||
+    lower.includes('ash plume') ||
+    lower.includes('hurricane warning') ||
+    lower.includes('typhoon warning') ||
+    lower.includes('tornado warning') ||
+    lower.includes('system outage') ||
+    lower.includes('it outage') ||
+    lower.includes('it woes') ||
+    lower.includes('manual check-in') ||
+    lower.includes('process passengers manually') ||
+    lower.includes('national strike') ||
+    lower.includes('airport strike') ||
+    lower.includes('airline strike') ||
+    lower.includes('atc strike') ||
+    lower.includes('air traffic control strike') ||
+    lower.includes('pilot strike') ||
+    lower.includes('halt commercial flights') ||
+    lower.includes('halt flights') ||
+    lower.includes('halt operations') ||
+    lower.includes('flight shutdown') ||
+    lower.includes('air traffic shutdown') ||
+    lower.includes('all flights canceled') ||
+    lower.includes('all flights cancelled') ||
+    lower.includes('most flights canceled') ||
+    lower.includes('most flights cancelled');
+
+  if (hasHardOperationalClosure) return false;
+
+  const nonDisruptionMarkers = [
+    'named no. 1',
+    'no. 1 for business travelers',
+    'sweet sixteen',
+    'consecutive year',
+    'award',
+    'ranked best',
+    'tops list',
+    'best airline',
+    'honored',
+    'celebrates',
+    'anniversary',
+    'warmest ',
+    'coolest ',
+    'hottest ',
+    'coldest ',
+    'climate summary',
+    'weather of ',
+    'monthly weather',
+    'seasonal outlook',
+    'cool met stuff',
+    'observatory open day',
+    'veterans day',
+    'new route',
+    'launches route',
+    'inaugural flight',
+    'skymiles',
+    'frequent flyer',
+    'loyalty program',
+    'delta lounge',
+    'sky club',
+    'quarterly earnings',
+    'financial results',
+    'sponsorship',
+    'sustainability report',
+    'podcast',
+    'press release',
+    'drought',
+    'agricultural',
+    'freeze watch',
+    'freeze warning',
+    'frost advisory',
+    'coastal waters',
+    'small craft advisory',
+    'beach hazards',
+    '定時',
+    '降灰予報（定時）',
+    'there is no warning in force',
+    'there are no tropical cyclones',
+  ];
+
+  return nonDisruptionMarkers.some((marker) => lower.includes(marker));
+}
+
+function isRecoveryOrNormalBulletin(text: string): boolean {
+  const lower = text.toLowerCase();
+  const recoveryPhrases = [
+    'resumes service',
+    'flights resume',
+    'flights have resumed',
+    'service restored',
+    'operations restored',
+    'operations to resume',
+    'resuming service',
+    'resumed normal',
+    'normal operations',
+    'ground stop lifted',
+    'ground delay lifted',
+    'all clear',
+    'no warning in force',
+    'there are no tropical cyclones',
+    'reopened',
+    'warning cancelled',
+    'cancelled warning',
+    'waiver expired',
+    'strike is over',
+    'strike ended',
+    'strike averted',
+    'strike called off',
+    'strike postponed',
+    'maintain normal schedule',
+  ];
+  return recoveryPhrases.some((p) => lower.includes(p));
+}
+
+function mapSeismicRegionToHubs(
+  place: string,
+  lat?: number,
+  lon?: number
+): { airports: string[]; firs: string[]; corridors: string[] } {
+  const lower = place.toLowerCase();
+  const isJapan =
+    lower.includes('japan') ||
+    lower.includes('honshu') ||
+    lower.includes('hokkaido') ||
+    lower.includes('kyushu') ||
+    lower.includes('shikoku') ||
+    lower.includes('ryukyu') ||
+    lower.includes('bonin') ||
+    lower.includes('izu') ||
+    lower.includes('tokyo') ||
+    lower.includes('sendai') ||
+    lower.includes('noto') ||
+    lower.includes('miyako') ||
+    lower.includes('fukushima') ||
+    (lat !== undefined && lon !== undefined && lat >= 24 && lat <= 46 && lon >= 122 && lon <= 150);
+
+  if (isJapan) {
+    return {
+      airports: ['HND', 'NRT', 'SDJ', 'KIX'],
+      firs: ['RJTD Tokyo FIR', 'RJJJ Fukuoka FIR'],
+      corridors: ['Transpacific (PACOTS)', 'East Asia Trunk'],
+    };
+  }
+  if (lower.includes('papua new guinea') || lower.includes('new britain') || lower.includes('bougainville')) {
+    return {
+      airports: ['POM', 'BNE', 'CNS'],
+      firs: ['AYPY Port Moresby FIR', 'YBBB Brisbane FIR'],
+      corridors: ['Australia - Southwest Pacific'],
+    };
+  }
+  if (lower.includes('solomon') || lower.includes('vanuatu') || lower.includes('fiji') || lower.includes('tonga') || lower.includes('kermadec')) {
+    return {
+      airports: ['HIR', 'NAN', 'AKL', 'BNE'],
+      firs: ['AGGG Honiara FIR', 'NFFF Nadi FIR'],
+      corridors: ['South Pacific Oceanic'],
+    };
+  }
+  if (lower.includes('indonesia') || lower.includes('java') || lower.includes('sumatra') || lower.includes('sulawesi') || lower.includes('molucca') || lower.includes('banda sea')) {
+    return {
+      airports: ['CGK', 'DPS', 'SIN'],
+      firs: ['WIIF Jakarta FIR', 'WAAF Ujung Pandang FIR'],
+      corridors: ['Southeast Asia - Australia'],
+    };
+  }
+  if (lower.includes('philippines') || lower.includes('mindanao') || lower.includes('luzon')) {
+    return {
+      airports: ['MNL', 'CEB', 'HKG'],
+      firs: ['RPHI Manila FIR'],
+      corridors: ['Western Pacific / South China Sea'],
+    };
+  }
+  if (lower.includes('taiwan') || lower.includes('hualien') || lower.includes('taitung')) {
+    return {
+      airports: ['TPE', 'KHH', 'HKG'],
+      firs: ['RCAA Taipei FIR'],
+      corridors: ['East Asia Trunk'],
+    };
+  }
+  if (lower.includes('alaska') || lower.includes('aleutian')) {
+    return {
+      airports: ['ANC', 'FAI', 'SEA'],
+      firs: ['PAZA Anchorage FIR'],
+      corridors: ['North Pacific Polar Routes'],
+    };
+  }
+  if (lower.includes('california') || lower.includes('nevada') || lower.includes('oregon') || lower.includes('washington')) {
+    return {
+      airports: ['LAX', 'SFO', 'SAN', 'SEA'],
+      firs: ['KZLA Los Angeles ARTCC', 'KZOA Oakland ARTCC'],
+      corridors: ['US West Coast Trunk'],
+    };
+  }
+  if (lower.includes('chile') || lower.includes('peru') || lower.includes('ecuador') || lower.includes('colombia')) {
+    return {
+      airports: ['SCL', 'LIM', 'BOG'],
+      firs: ['SCEZ Santiago FIR', 'SPIM Lima FIR'],
+      corridors: ['Andean South America Trunk'],
+    };
+  }
+  if (lower.includes('turkey') || lower.includes('türkiye') || lower.includes('greece') || lower.includes('aegean') || lower.includes('italy')) {
+    return {
+      airports: ['IST', 'ATH', 'FCO'],
+      firs: ['LTBB Istanbul FIR', 'LGGG Athens FIR'],
+      corridors: ['Eastern Mediterranean - Europe'],
+    };
+  }
+  if (lower.includes('new zealand')) {
+    return {
+      airports: ['AKL', 'SYD'],
+      firs: ['NZZC New Zealand FIR'],
+      corridors: ['Tasman Corridor'],
+    };
+  }
+  if (lower.includes('iceland') || lower.includes('reykjanes')) {
+    return {
+      airports: ['KEF', 'LHR'],
+      firs: ['BIRD Reykjavik FIR'],
+      corridors: ['North Atlantic Tracks (NAT)'],
+    };
+  }
+  if (lower.includes('mariana') || lower.includes('guam') || lower.includes('saipan')) {
+    return {
+      airports: ['HNL', 'NRT', 'MNL'],
+      firs: ['KZAK Oakland Oceanic FIR'],
+      corridors: ['Central Pacific Oceanic'],
+    };
+  }
+
+  return {
+    airports: [],
+    firs: ['Regional Oceanic / En-Route FIR'],
+    corridors: ['Regional Transit Tracks'],
+  };
+}
+
 function evaluateWithHeuristics(
   headline: string,
   rawSummary: string,
   sourceCategory: IngestedNewsItem['sourceCategory']
 ): NewsEvaluationResult {
-  const fullText = `${headline} — ${rawSummary}`.toLowerCase();
+  const combined = `${headline} — ${rawSummary}`;
+  const fullText = combined.toLowerCase();
 
-  // 1. Quarantined low-level noise detection
+  // 1. Reject non-disruption articles (awards, climate summaries, scheduled admin notices, cold/drought notices)
+  if (isNonDisruptionArticle(combined)) {
+    return {
+      priorityScore: 12,
+      severity: 'LOW',
+      estimatedDelayedFlights: 0,
+      estimatedCancelledFlights: 0,
+      avgDelayMinutes: 0,
+      impactedAirports: [],
+      impactedFIRs: ['None — Non-Disruption Bulletin'],
+      primaryCorridors: ['None'],
+      recommendedAction: 'Non-operational press release, climate recap, or scheduled administrative item. Filtered automatically.',
+      notamCode: 'FILTERED-NON-OPS',
+    };
+  }
+
+  // 2. Quarantined low-level ramp/local maintenance noise
   const isNoise =
     fullText.includes('baggage') ||
     fullText.includes('conveyor') ||
@@ -1171,7 +1190,7 @@ function evaluateWithHeuristics(
     isNoise &&
     !fullText.includes('volcano') &&
     !fullText.includes('eruption') &&
-    !fullText.includes('closure') &&
+    !fullText.includes('ground stop') &&
     !fullText.includes('outage') &&
     !fullText.includes('hurricane') &&
     !fullText.includes('typhoon')
@@ -1182,189 +1201,262 @@ function evaluateWithHeuristics(
       estimatedDelayedFlights: 1,
       estimatedCancelledFlights: 0,
       avgDelayMinutes: 15,
-      impactedAirports: ['LOCAL'],
+      impactedAirports: extractIataCodesFromText(combined).slice(0, 1),
       impactedFIRs: ['Local Station Ramp'],
-      primaryCorridors: ['Domestic Ramp Feeder'],
+      primaryCorridors: ['Local Ramp Feeder'],
       recommendedAction: 'Routine local ramp maintenance. No broad air traffic restriction warranted.',
       notamCode: `LOCAL-RAMP-${Math.floor(100 + Math.random() * 900)}`,
     };
   }
 
-  // 2. Critical Disasters & Major Earthquakes
+  const extractedHubs = extractIataCodesFromText(combined);
+
+  // 3. Earthquakes / Tsunamis (strictly mapped to actual region)
   if (
+    sourceCategory === 'EARTHQUAKE_SEISMIC' ||
     fullText.includes('earthquake') ||
     fullText.includes('tsunami') ||
-    fullText.includes('seismic') ||
-    fullText.includes('noto') ||
-    fullText.includes('miyako') ||
-    fullText.includes('honmachi') ||
-    (fullText.includes('japan') && (fullText.includes('quake') || fullText.includes('runway') || fullText.includes('jcab'))) ||
-    sourceCategory === 'EARTHQUAKE_SEISMIC'
+    fullText.includes('seismic')
   ) {
-    const isM7 = fullText.includes('m7') || fullText.includes('7.') || fullText.includes('tsunami') || fullText.includes('major');
+    const magMatch = combined.match(/M(\d+(?:\.\d+)?)/i);
+    const mag = magMatch ? parseFloat(magMatch[1]) : 5.5;
+    const region = mapSeismicRegionToHubs(combined);
+    const airports = extractedHubs.length > 0 ? extractedHubs : region.airports;
+
+    // Below 5.0 outside major hubs or unmapped open ocean: keep LOW/MEDIUM
+    if (mag < 5.0 && airports.length === 0) {
+      return {
+        priorityScore: 22,
+        severity: 'LOW',
+        estimatedDelayedFlights: 0,
+        estimatedCancelledFlights: 0,
+        avgDelayMinutes: 0,
+        impactedAirports: [],
+        impactedFIRs: region.firs,
+        primaryCorridors: region.corridors,
+        recommendedAction: 'Remote low-magnitude tremor with no major hub proximity.',
+        notamCode: 'SEISMIC-MINOR',
+      };
+    }
+
+    const isMajor = mag >= 6.5 || fullText.includes('tsunami');
+    const isStrong = mag >= 5.7;
     return {
-      priorityScore: isM7 ? 95 : 82,
-      severity: isM7 ? 'CRITICAL' : 'HIGH',
-      estimatedDelayedFlights: isM7 ? 1850 : 740,
-      estimatedCancelledFlights: isM7 ? 420 : 160,
-      avgDelayMinutes: isM7 ? 210 : 130,
-      impactedAirports: ['HND', 'NRT', 'SDJ', 'KIX', 'KIJ'],
-      impactedFIRs: ['RJTD Tokyo Oceanic & Domestic', 'RPHI Manila'],
-      primaryCorridors: ['Transpacific (PACOTS)', 'Japan Domestic Trunk Airways'],
-      recommendedAction: 'Execute urgent seismic airport recovery protocol. Suspend departures for runway integrity inspections; verify ILS calibration and terminal emergency power.',
-      notamCode: `NOTAM-JCAB-SEISMIC-${Math.floor(1000 + Math.random() * 9000)}/26`,
+      priorityScore: isMajor ? 92 : isStrong ? 76 : 56,
+      severity: isMajor ? 'CRITICAL' : isStrong ? 'HIGH' : 'MEDIUM',
+      estimatedDelayedFlights: isMajor ? 1200 : isStrong ? 380 : 95,
+      estimatedCancelledFlights: isMajor ? 280 : isStrong ? 65 : 12,
+      avgDelayMinutes: isMajor ? 165 : isStrong ? 85 : 35,
+      impactedAirports: airports,
+      impactedFIRs: region.firs,
+      primaryCorridors: region.corridors,
+      recommendedAction: isMajor
+        ? 'Execute urgent seismic airport safety protocol. Inspect runways/ILS and hold arrivals pending structural clearance.'
+        : 'Monitor local civil aviation runway inspection advisories and verify alternate fuel reserves.',
+      notamCode: `SEISMIC-M${mag.toFixed(1)}-${Math.floor(1000 + Math.random() * 9000)}`,
     };
   }
 
-  // IATA Airspace & Airline Operations Bulletins
+  // 4. Volcanic Ash / VAAC
   if (
-    fullText.includes('iata') ||
-    fullText.includes('airspace information exchange') ||
-    fullText.includes('aidx') ||
-    fullText.includes('airline alliance crisis') ||
-    sourceCategory === 'IATA_AIRLINE_OPS'
-  ) {
-    return {
-      priorityScore: 84,
-      severity: 'HIGH',
-      estimatedDelayedFlights: 940,
-      estimatedCancelledFlights: 210,
-      avgDelayMinutes: 115,
-      impactedAirports: ['DXB', 'LHR', 'SIN', 'FRA', 'CDG'],
-      impactedFIRs: ['Global Network Airways', 'Eurocontrol Central', 'ICAO MID'],
-      primaryCorridors: ['Europe <-> Asia Southern Corridor', 'Transcontinental Airways'],
-      recommendedAction: 'Adhere to IATA Airspace Information Exchange reroute directives. File +60 minute buffer reserves.',
-      notamCode: `NOTAM-IATA-OPS-${Math.floor(1000 + Math.random() * 9000)}/26`,
-    };
-  }
-
-  // Airline Fleet Grounding & Airworthiness Directives
-  if (
-    fullText.includes('airworthiness directive') ||
-    fullText.includes('fleet ground') ||
-    fullText.includes('engine inspection') ||
-    fullText.includes('ead ') ||
-    fullText.includes('turbofan')
-  ) {
-    return {
-      priorityScore: 86,
-      severity: 'HIGH',
-      estimatedDelayedFlights: 1120,
-      estimatedCancelledFlights: 360,
-      avgDelayMinutes: 140,
-      impactedAirports: ['ORD', 'LHR', 'FRA', 'DFW', 'JFK'],
-      impactedFIRs: ['FAA Command Center', 'Eurocontrol NMOC'],
-      primaryCorridors: ['Transatlantic Trunk Routes', 'US Domestic Widebody Network'],
-      recommendedAction: 'Pull affected aircraft registrations for mandatory hangar inspections. Activate reserve fleet capacity.',
-      notamCode: `FAA-EAD-${Math.floor(1000 + Math.random() * 9000)}/26`,
-    };
-  }
-
-  if (
+    sourceCategory === 'VOLCANO_VAAC' ||
     fullText.includes('volcan') ||
     fullText.includes('ash plume') ||
-    fullText.includes('eruption') ||
-    fullText.includes('fl380') ||
-    fullText.includes('fl300') ||
-    fullText.includes('fl350') ||
-    sourceCategory === 'VOLCANO_VAAC'
+    fullText.includes('eruption')
   ) {
+    const airports = extractedHubs.length > 0 ? extractedHubs : ['KEF', 'ANC', 'TYO'].filter((c) => MAJOR_AIRPORT_CODES.has(c));
     return {
-      priorityScore: 94,
+      priorityScore: 90,
       severity: 'CRITICAL',
-      estimatedDelayedFlights: 1250,
-      estimatedCancelledFlights: 280,
-      avgDelayMinutes: 220,
-      impactedAirports: ['KEF', 'LHR', 'JFK', 'BOS', 'AMS'],
-      impactedFIRs: ['EGGX Shanwick', 'BIRD Reykjavik', 'CZQX Gander'],
-      primaryCorridors: ['North Atlantic Tracks (NAT)', 'Sub-Arctic Corridors'],
-      recommendedAction: 'Execute urgent volcanic ash avoidance protocol. Suspend organized oceanic tracks and divert south.',
-      notamCode: `NOTAM-VAAC-${Math.floor(1000 + Math.random() * 9000)}/26`,
+      estimatedDelayedFlights: 950,
+      estimatedCancelledFlights: 220,
+      avgDelayMinutes: 180,
+      impactedAirports: airports.length > 0 ? airports : ['KEF', 'LHR', 'AMS'],
+      impactedFIRs: ['VAAC Advisory Airspace', 'Oceanic Tracks'],
+      primaryCorridors: ['Affected Volcanic Ash Avoidance Corridors'],
+      recommendedAction: 'Execute volcanic ash avoidance protocol. Re-file tracks around FL300+ ash cloud boundaries.',
+      notamCode: `VAAC-ASH-${Math.floor(1000 + Math.random() * 9000)}`,
     };
   }
 
-  if (
+  // 5. Nationwide Ground Stop / Conflict Zone / Airspace Closure / IT & ATC Communications Outage
+  const isNationwideGroundStop =
+    fullText.includes('nationwide ground stop') ||
+    fullText.includes('national ground stop') ||
+    fullText.includes('national stop') ||
+    fullText.includes('all departing flights') ||
+    fullText.includes('all u.s. airports') ||
+    fullText.includes('all us airports') ||
+    fullText.includes('flights halted') ||
+    fullText.includes('flights grounded') ||
+    fullText.includes('across us') ||
+    fullText.includes('across u.s.') ||
+    fullText.includes('across the u.s.');
+
+  const isAtcCommsOrItOutage =
+    fullText.includes('air traffic control') ||
+    fullText.includes('air traffic communications') ||
+    fullText.includes('communications problems') ||
+    fullText.includes('communication issue') ||
+    fullText.includes('communication system outage') ||
+    fullText.includes('telecommunications outage') ||
+    fullText.includes('air route traffic control') ||
     fullText.includes('sita') ||
-    fullText.includes('dcs') ||
+    fullText.includes('dcs outage') ||
     fullText.includes('global it outage') ||
-    fullText.includes('network down') ||
     fullText.includes('radar blackout') ||
-    fullText.includes('atc computer') ||
-    fullText.includes('telecom failure')
-  ) {
-    return {
-      priorityScore: 96,
-      severity: 'CRITICAL',
-      estimatedDelayedFlights: 2600,
-      estimatedCancelledFlights: 620,
-      avgDelayMinutes: 195,
-      impactedAirports: ['DXB', 'LHR', 'FRA', 'SIN', 'CDG'],
-      impactedFIRs: ['Global Network Infrastructure'],
-      primaryCorridors: ['Global Transcontinental Trunk Routes'],
-      recommendedAction: 'Revert to manual dispatch loadsheets and offline voice ATC relays. Enact international departure ground stop.',
-      notamCode: `NOTAM-SYS-OPS-${Math.floor(1000 + Math.random() * 9000)}/26`,
-    };
-  }
+    fullText.includes('atc outage');
+
+  const isAllFlightsSuspended =
+    (fullText.includes('all flights') && (fullText.includes('suspended') || fullText.includes('halted') || fullText.includes('grounded') || fullText.includes('canceled') || fullText.includes('cancelled')));
 
   if (
+    isNationwideGroundStop ||
+    isAtcCommsOrItOutage ||
+    isAllFlightsSuspended ||
     fullText.includes('airspace closure') ||
+    fullText.includes('airspace closed') ||
     fullText.includes('missile') ||
     fullText.includes('conflict zone') ||
-    fullText.includes('buffer zone') ||
-    fullText.includes('no-fly zone') ||
-    fullText.includes('forbidden airspace')
+    fullText.includes('no-fly zone')
   ) {
+    const isUsNational = isNationwideGroundStop || fullText.includes('faa') || (fullText.includes('u.s.') && !isAllFlightsSuspended);
+    const airports =
+      isNationwideGroundStop && isUsNational
+        ? ['ATL', 'ORD', 'JFK', 'EWR', 'LAX', 'DFW', 'DEN', 'SFO', 'MIA', 'BOS']
+        : extractedHubs.length > 0
+        ? extractedHubs
+        : isAtcCommsOrItOutage
+        ? ['ORD', 'ATL', 'LHR', 'FRA', 'DXB']
+        : ['DXB', 'DOH', 'IST', 'TLV'];
     return {
-      priorityScore: 88,
-      severity: 'HIGH',
-      estimatedDelayedFlights: 780,
-      estimatedCancelledFlights: 190,
-      avgDelayMinutes: 145,
-      impactedAirports: ['DXB', 'DOH', 'IST', 'AUH'],
-      impactedFIRs: ['OKAC Kuwait', 'OSTT Damascus', 'OIIX Tehran', 'ORBB Baghdad'],
-      primaryCorridors: ['Europe-Asia Corridor', 'Gulf Transit Tracks'],
-      recommendedAction: 'Mandatory avoidance of designated FIR buffer zones. Reroute via Cairo and Saudi Arabia transit tracks.',
-      notamCode: `NOTAM-SEC-AIR-${Math.floor(1000 + Math.random() * 9000)}/26`,
+      priorityScore: isNationwideGroundStop ? 98 : 90,
+      severity: 'CRITICAL',
+      estimatedDelayedFlights: isNationwideGroundStop ? 8500 : isAtcCommsOrItOutage ? 2400 : 720,
+      estimatedCancelledFlights: isNationwideGroundStop ? 1450 : isAtcCommsOrItOutage ? 480 : 185,
+      avgDelayMinutes: isNationwideGroundStop ? 185 : 145,
+      impactedAirports: airports,
+      impactedFIRs: isNationwideGroundStop
+        ? ['FAA National Airspace System (All CONUS ARTCCs)']
+        : isAtcCommsOrItOutage
+        ? ['Multi-FIR ATC / Communications Systems']
+        : ['Regional Conflict FIR Buffer'],
+      primaryCorridors: isNationwideGroundStop
+        ? ['US Domestic Trunk Network', 'North Atlantic Tracks (NAT)', 'Transpacific (PACOTS)']
+        : isAtcCommsOrItOutage
+        ? ['Global Trunk Networks']
+        : ['Europe - Middle East - Asia Corridor'],
+      recommendedAction: isNationwideGroundStop
+        ? 'CRITICAL NATIONAL STOP: Hold all affected departures, monitor FAA ATCSCC EDCT recovery bulletins, and protect international diversions.'
+        : isAtcCommsOrItOutage
+        ? 'Switch to manual dispatch loadsheets and backup VHF/HF ATC relays.'
+        : 'Enforce mandatory FIR avoidance routing and carry extra diversion fuel.',
+      notamCode: isNationwideGroundStop
+        ? 'FAA-NATL-STOP-CRIT'
+        : `NOTAM-CRIT-${Math.floor(1000 + Math.random() * 9000)}`,
     };
   }
 
-  // 3. High Disasters: Severe Meteorological Hazards
+  // 6. FAA Ground Stop / Ground Delay / Airport Closure
+  if (
+    fullText.includes('ground stop') ||
+    fullText.includes('ground delay') ||
+    fullText.includes('faa command center') ||
+    fullText.includes('atcscc')
+  ) {
+    const avgMatch = combined.match(/avg[:\s]+(\d+)\s*min/i);
+    const avgMin = avgMatch ? parseInt(avgMatch[1], 10) : fullText.includes('ground stop') ? 65 : 40;
+    const airports = extractedHubs.length > 0 ? extractedHubs : ['ORD'];
+    const isStop = fullText.includes('ground stop');
+    const isHigh = isStop || avgMin >= 45;
+    return {
+      priorityScore: isStop ? 78 : avgMin >= 45 ? 68 : 54,
+      severity: isHigh ? 'HIGH' : 'MEDIUM',
+      estimatedDelayedFlights: isStop ? 280 : Math.max(80, Math.round(avgMin * 3.5)),
+      estimatedCancelledFlights: isStop ? 45 : Math.round(avgMin * 0.3),
+      avgDelayMinutes: avgMin,
+      impactedAirports: airports,
+      impactedFIRs: ['FAA ATCSCC National Airspace'],
+      primaryCorridors: ['North America Trunk Network'],
+      recommendedAction: isStop
+        ? 'Execute departure holding for affected FAA hub and monitor EDCT release times.'
+        : 'Monitor FAA EDCT slot allocations and adjust turnaround buffers.',
+      notamCode: `FAA-${airports[0] || 'NAS'}-${isStop ? 'GS' : 'GDP'}`,
+    };
+  }
+
+  // 7. Severe Weather / Tropical Cyclones / Typhoons
   if (
     fullText.includes('typhoon') ||
     fullText.includes('hurricane') ||
     fullText.includes('cyclone') ||
     fullText.includes('blizzard') ||
-    fullText.includes('super typhoon') ||
-    fullText.includes('gusts 120') ||
-    fullText.includes('category 4') ||
-    fullText.includes('category 5')
+    fullText.includes('tornado warning') ||
+    fullText.includes('severe thunderstorm warning') ||
+    fullText.includes('ice storm')
   ) {
+    const isExtreme =
+      fullText.includes('category 4') ||
+      fullText.includes('category 5') ||
+      fullText.includes('super typhoon') ||
+      fullText.includes('signal no. 8') ||
+      fullText.includes('signal no. 9') ||
+      fullText.includes('signal no. 10') ||
+      fullText.includes('black rainstorm');
+    const airports = extractedHubs.length > 0 ? extractedHubs : ['MIA', 'MCO'];
     return {
-      priorityScore: 82,
-      severity: 'HIGH',
-      estimatedDelayedFlights: 890,
-      estimatedCancelledFlights: 340,
-      avgDelayMinutes: 160,
-      impactedAirports: ['HND', 'NRT', 'TPE', 'HKG'],
-      impactedFIRs: ['RJTD Tokyo', 'RCAA Taipei', 'VHHK Hong Kong'],
-      primaryCorridors: ['Western Pacific / Transpacific Route'],
-      recommendedAction: 'Activate tropical cyclone contingency protocol. Mandate extra holding reserve fuel and alternate airport filings.',
-      notamCode: `NOTAM-MET-TYPH-${Math.floor(1000 + Math.random() * 9000)}/26`,
+      priorityScore: isExtreme ? 86 : 70,
+      severity: isExtreme ? 'CRITICAL' : 'HIGH',
+      estimatedDelayedFlights: isExtreme ? 920 : 310,
+      estimatedCancelledFlights: isExtreme ? 340 : 85,
+      avgDelayMinutes: isExtreme ? 160 : 75,
+      impactedAirports: airports,
+      impactedFIRs: ['Affected Regional Weather FIR'],
+      primaryCorridors: ['Affected Regional Trunk Routes'],
+      recommendedAction: 'Activate severe weather contingency. Carry extra holding fuel and verify alternate airports.',
+      notamCode: `MET-WARN-${Math.floor(1000 + Math.random() * 9000)}`,
     };
   }
 
-  // 4. Medium Disasters: Flow metering, airway slots, tactical weather diversions
+  // 8. Verified Airline Weather / Operational Waiver or Fleet Grounding
+  if (
+    fullText.includes('weather waiver') ||
+    fullText.includes('travel waiver') ||
+    fullText.includes('airworthiness directive') ||
+    fullText.includes('fleet ground') ||
+    fullText.includes('operations suspended') ||
+    fullText.includes('flights suspended')
+  ) {
+    const airports = extractedHubs.length > 0 ? extractedHubs : ['ATL', 'MSP'];
+    const isFleet = fullText.includes('airworthiness directive') || fullText.includes('fleet ground');
+    return {
+      priorityScore: isFleet ? 78 : 66,
+      severity: 'HIGH',
+      estimatedDelayedFlights: isFleet ? 450 : 240,
+      estimatedCancelledFlights: isFleet ? 120 : 65,
+      avgDelayMinutes: isFleet ? 95 : 70,
+      impactedAirports: airports,
+      impactedFIRs: ['Airline Operations Control'],
+      primaryCorridors: ['Impacted Carrier Network'],
+      recommendedAction: isFleet
+        ? 'Pull affected aircraft tails for mandatory airworthiness inspection and swap reserve capacity.'
+        : 'Activate flexible rebooking waiver protocols and protect connecting bank integrity.',
+      notamCode: `OPS-WAIVER-${Math.floor(1000 + Math.random() * 9000)}`,
+    };
+  }
+
+  // 9. General flow / mild operational bulletin
   return {
-    priorityScore: 56,
-    severity: 'MEDIUM',
-    estimatedDelayedFlights: 145,
-    estimatedCancelledFlights: 18,
-    avgDelayMinutes: 58,
-    impactedAirports: ['ORD', 'ATL', 'DFW'],
-    impactedFIRs: ['KZAU Chicago', 'KZTL Atlanta'],
-    primaryCorridors: ['Transcontinental Airway Corridor'],
-    recommendedAction: 'Execute tactical flow metering. Station dispatchers should prepare for rolling departure slots.',
-    notamCode: `NOTAM-FLOW-${Math.floor(1000 + Math.random() * 9000)}/26`,
+    priorityScore: 32,
+    severity: 'LOW',
+    estimatedDelayedFlights: 15,
+    estimatedCancelledFlights: 0,
+    avgDelayMinutes: 20,
+    impactedAirports: extractedHubs,
+    impactedFIRs: ['Regional Advisory'],
+    primaryCorridors: ['Regional Corridor'],
+    recommendedAction: 'Monitor situational bulletin. Impact remains below hub-disruption threshold.',
+    notamCode: `ADV-${Math.floor(1000 + Math.random() * 9000)}`,
   };
 }
 
@@ -1372,22 +1464,35 @@ async function evaluateIncomingNews(
   headline: string,
   rawSummary: string,
   source: string,
-  sourceCategory: IngestedNewsItem['sourceCategory']
+  sourceCategory: IngestedNewsItem['sourceCategory'],
+  options?: {
+    sourceFeedKey?: string;
+    overrideEval?: Partial<NewsEvaluationResult>;
+    skipGemini?: boolean;
+    publishedAt?: string;
+    verificationStatus?: IngestedNewsItem['verificationStatus'];
+    verifiedBy?: string[];
+    telemetrySource?: IngestedNewsItem['telemetrySource'];
+  }
 ): Promise<IngestedNewsItem> {
-  // 1. Establish deterministic baseline using comprehensive aviation heuristic filter
-  const evaluation: NewsEvaluationResult = evaluateWithHeuristics(headline, rawSummary, sourceCategory);
+  // 1. Deterministic heuristic evaluation + optional explicit feed overrides
+  const heuristicEval = evaluateWithHeuristics(headline, rawSummary, sourceCategory);
+  const evaluation: NewsEvaluationResult = {
+    ...heuristicEval,
+    ...(options?.overrideEval || {}),
+  };
 
-  // 2. If Gemini AI is initialized and not in quota exhaustion cooldown, enrich via AI
-  if (ai && Date.now() > geminiQuotaExhaustedUntil) {
+  const nonDisruption = isNonDisruptionArticle(`${headline} — ${rawSummary}`);
+
+  // 2. Optional Gemini enrichment only for real unstructured disruption articles (never on PR noise or structured FAA/USGS/NHC feeds)
+  if (!nonDisruption && !options?.skipGemini && ai && Date.now() > geminiQuotaExhaustedUntil) {
     try {
       const prompt = `You are an automated aviation intelligence filter system.
-Analyze this incoming global news/disaster update to determine if it causes global or multi-hub flight delays.
-Strictly filter out low-level noise (minor baggage belt stops, single turnaround delays, routine weather).
-Assign severity: 'CRITICAL', 'HIGH', 'MEDIUM', or 'LOW'.
-CRITICAL: Volcanic ash FL300+, oceanic track shutdowns (NAT/PACOTS), major DCS airline IT crash, conflict airspace closure, 1000+ flights impacted.
-HIGH: Category 4/5 hurricane/typhoon over major hubs (Tokyo, Florida, Hong Kong), severe radar/ATC outage, 300-1000 flights impacted.
-MEDIUM: Cross-border tactical airway restriction, slot bottlenecks, regional cascade delays 40-300 flights.
-LOW (NOISE): Local gate holds, single flight maintenance, luggage belt jam, routine drizzle with no flight restrictions.
+Analyze this incoming global news/disaster update to determine if it causes genuine airport or airspace delays.
+CRITICAL RULES:
+- PR awards, "named No. 1", airline rankings, monthly climate recaps ("warmest October"), routine curfews, and marketing news MUST be rated severity: "LOW", priorityScore <= 15, estimatedDelayedFlights: 0.
+- Assign severity: 'CRITICAL', 'HIGH', 'MEDIUM', or 'LOW'.
+- Only list ACTUAL IATA airport codes directly impacted by the event's geography. NEVER invent unrelated global hubs.
 
 News Headline: "${headline}"
 Full Details: "${rawSummary}"
@@ -1414,7 +1519,7 @@ Respond ONLY with valid JSON:
       });
 
       const parsed = JSON.parse(aiRes.text || '{}');
-      if (parsed.priorityScore) evaluation.priorityScore = parsed.priorityScore;
+      if (parsed.priorityScore !== undefined) evaluation.priorityScore = parsed.priorityScore;
       if (parsed.severity) evaluation.severity = parsed.severity;
       if (parsed.estimatedDelayedFlights !== undefined) evaluation.estimatedDelayedFlights = parsed.estimatedDelayedFlights;
       if (parsed.estimatedCancelledFlights !== undefined) evaluation.estimatedCancelledFlights = parsed.estimatedCancelledFlights;
@@ -1427,13 +1532,18 @@ Respond ONLY with valid JSON:
     } catch (e: unknown) {
       const errStr = String(e);
       if (errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || errStr.includes('Quota exceeded')) {
-        // Cooldown for 30 minutes to protect against repeating rate-limit errors
         geminiQuotaExhaustedUntil = Date.now() + 30 * 60 * 1000;
-        console.info('[SkyAlert] Gemini quota reached limit (429), automatically activated internal heuristic filter engine.');
-      } else {
-        console.info('[SkyAlert] AI evaluation notice, fell back to heuristic engine.');
+        logErrorOnce('GEMINI_429', 'Gemini quota reached limit (429), operating on deterministic heuristic filter engine.');
       }
     }
+  }
+
+  // Hard guard: Non-disruption articles never escalate regardless of AI response
+  if (nonDisruption) {
+    evaluation.severity = 'LOW';
+    evaluation.priorityScore = 12;
+    evaluation.estimatedDelayedFlights = 0;
+    evaluation.estimatedCancelledFlights = 0;
   }
 
   const filterDecision = evaluateNewsNoiseFilter(
@@ -1449,18 +1559,24 @@ Respond ONLY with valid JSON:
     daemonConfig
   );
 
-  const itemId = `WIRE-2026-${filterDecision.severity.slice(0, 4)}-${Math.floor(1000 + Math.random() * 9000)}`;
+  // If explicit override specified a severity (e.g. FAA Delay = MEDIUM/HIGH), honor min cap without inflating PR noise
+  const effectiveSeverity =
+    options?.overrideEval?.severity && filterDecision.allowBroadcast
+      ? options.overrideEval.severity
+      : filterDecision.severity;
+
+  const itemId = `WIRE-2026-${effectiveSeverity.slice(0, 4)}-${Math.floor(1000 + Math.random() * 9000)}`;
 
   // Stateful incident fingerprinting & deduplication
-  const fingerprint = getIncidentFingerprint(headline, sourceCategory);
+  const fingerprint = getIncidentFingerprint(headline, sourceCategory, options?.sourceFeedKey);
   const existingIncident = trackedIncidents.get(fingerprint);
-  const isSeverityChanged = !existingIncident || existingIncident.lastSeverity !== filterDecision.severity;
-  const isDuplicateDropped = daemonConfig.dedupEnabled && !isSeverityChanged;
+  const isSeverityChanged = !existingIncident || existingIncident.lastSeverity !== effectiveSeverity;
+  const isDuplicateDropped = daemonConfig.dedupEnabled && !isSeverityChanged && filterDecision.allowBroadcast;
 
-  if (isSeverityChanged) {
+  if (filterDecision.allowBroadcast && isSeverityChanged) {
     trackedIncidents.set(fingerprint, {
       fingerprint,
-      lastSeverity: filterDecision.severity,
+      lastSeverity: effectiveSeverity,
       lastNotifiedAt: new Date().toISOString(),
       count: (existingIncident?.count || 0) + 1,
     });
@@ -1469,7 +1585,7 @@ Respond ONLY with valid JSON:
   }
 
   const finalFilterReason = isDuplicateDropped
-    ? `SUPPRESSED (DEDUPLICATED): Disaster "${fingerprint}" already tracked at ${filterDecision.severity} severity with no change. Notification suppressed to eliminate repeated channel chatter.`
+    ? `SUPPRESSED (DEDUPLICATED): Incident "${fingerprint}" already tracked at ${effectiveSeverity} severity with no change.`
     : filterDecision.reason;
 
   const item: IngestedNewsItem = {
@@ -1478,11 +1594,12 @@ Respond ONLY with valid JSON:
     summary: rawSummary,
     source,
     sourceCategory,
-    publishedAt: new Date().toISOString(),
+    sourceFeedKey: options?.sourceFeedKey,
+    publishedAt: options?.publishedAt || new Date().toISOString(),
     ingestedAt: new Date().toISOString(),
     evaluated: true,
     priorityScore: filterDecision.priorityScore,
-    severity: filterDecision.severity,
+    severity: effectiveSeverity,
     isFilteredOut: !filterDecision.allowBroadcast,
     filterReason: finalFilterReason,
     estimatedDelayedFlights: evaluation.estimatedDelayedFlights,
@@ -1497,306 +1614,1800 @@ Respond ONLY with valid JSON:
     previousSeverity: existingIncident?.lastSeverity,
     hasSeverityChanged: isSeverityChanged,
     isDuplicateDropped,
-    teamsDispatch: {
-      dispatched: false,
-    },
-    whatsAppDispatch: {
-      dispatched: false,
-    },
-    emailDispatch: {
-      dispatched: false,
-    },
+    status: 'ACTIVE',
+    autoResolved: false,
+    verificationStatus: options?.verificationStatus,
+    verifiedBy: options?.verifiedBy,
+    telemetrySource: options?.telemetrySource || 'ESTIMATED',
+    teamsDispatch: { dispatched: false },
+    whatsAppDispatch: { dispatched: false },
+    emailDispatch: { dispatched: false },
   };
 
   if (!item.isFilteredOut && !item.isDuplicateDropped) {
-    if (daemonConfig.autoDispatchTeams && daemonConfig.teamsEnabled && daemonConfig.msTeamsWebhookUrl) {
-      const dispatchResult = await dispatchToMSTeamsChannel(daemonConfig.msTeamsWebhookUrl, item);
-      item.teamsDispatch = dispatchResult;
-    }
-    if (daemonConfig.autoDispatchWhatsApp && daemonConfig.whatsAppEnabled && daemonConfig.whatsAppPhone) {
-      const waResult = await dispatchToWhatsAppChannel(daemonConfig, item);
-      item.whatsAppDispatch = waResult;
-    }
-    if (daemonConfig.autoDispatchEmail && daemonConfig.emailEnabled && daemonConfig.emailRecipients) {
-      const emailResult = await dispatchToEmailChannel(daemonConfig, item);
-      item.emailDispatch = emailResult;
-    }
+    await autoDispatchItemChannels(item);
   } else if (item.isDuplicateDropped) {
-    item.teamsDispatch = {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.',
-    };
-    item.whatsAppDispatch = {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.',
-    };
-    item.emailDispatch = {
-      dispatched: false,
-      responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.',
-    };
+    item.teamsDispatch = { dispatched: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
+    item.whatsAppDispatch = { dispatched: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
+    item.emailDispatch = { dispatched: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
   } else {
-    item.teamsDispatch = {
-      dispatched: false,
-      responseDetail: 'DROPPED: Low-level noise filtered out before MS Teams dispatch.',
-    };
-    item.whatsAppDispatch = {
-      dispatched: false,
-      responseDetail: 'DROPPED: Low-level noise filtered out before WhatsApp dispatch.',
-    };
-    item.emailDispatch = {
-      dispatched: false,
-      responseDetail: 'DROPPED: Low-level noise filtered out before Email dispatch.',
-    };
+    item.teamsDispatch = { dispatched: false, responseDetail: 'DROPPED: Low-level noise filtered out before MS Teams dispatch.' };
+    item.whatsAppDispatch = { dispatched: false, responseDetail: 'DROPPED: Low-level noise filtered out before WhatsApp dispatch.' };
+    item.emailDispatch = { dispatched: false, responseDetail: 'DROPPED: Low-level noise filtered out before Email dispatch.' };
   }
 
   return item;
 }
 
-async function pollLiveAviationFeeds(): Promise<IngestedNewsItem[]> {
-  const newItems: IngestedNewsItem[] = [];
+async function autoDispatchItemChannels(item: IngestedNewsItem) {
+  if (daemonConfig.autoDispatchTeams && daemonConfig.teamsEnabled && daemonConfig.msTeamsWebhookUrl) {
+    item.teamsDispatch = await dispatchToMSTeamsChannel(daemonConfig.msTeamsWebhookUrl, item);
+  }
+  if (daemonConfig.autoDispatchWhatsApp && daemonConfig.whatsAppEnabled && daemonConfig.whatsAppPhone) {
+    item.whatsAppDispatch = await dispatchToWhatsAppChannel(daemonConfig, item);
+  }
+  if (daemonConfig.autoDispatchEmail && daemonConfig.emailEnabled && daemonConfig.emailRecipients) {
+    item.emailDispatch = await dispatchToEmailChannel(daemonConfig, item);
+  }
+}
 
-  // 1. USGS Real-time Earthquakes (focusing on Japan and Pacific Rim airport impacts)
+interface LiveFeedCandidate {
+  sourceFeedKey: string;
+  headline: string;
+  summary: string;
+  source: string;
+  sourceCategory: IngestedNewsItem['sourceCategory'];
+  overrideEval?: Partial<NewsEvaluationResult>;
+  skipGemini?: boolean;
+  publishedAt?: string;
+  verificationStatus?: IngestedNewsItem['verificationStatus'];
+  verifiedBy?: string[];
+  telemetrySource?: IngestedNewsItem['telemetrySource'];
+  corroboratingKeys?: string[];
+  requiresLiveVerification?: boolean;
+}
+
+interface RecoverySignal {
+  feedPrefix: string;
+  headline: string;
+  source: string;
+}
+
+interface LiveFeedScanResult {
+  polledSources: Set<string>;
+  activeFeedKeys: Set<string>;
+  recoverySignals: RecoverySignal[];
+  candidates: LiveFeedCandidate[];
+}
+
+const IATA_TO_ICAO: Record<string, string> = {
+  ATL: 'KATL', ORD: 'KORD', DFW: 'KDFW', DEN: 'KDEN', LAX: 'KLAX', JFK: 'KJFK',
+  EWR: 'KEWR', LGA: 'KLGA', SFO: 'KSFO', SEA: 'KSEA', BOS: 'KBOS', MIA: 'KMIA',
+  MCO: 'KMCO', IAD: 'KIAD', IAH: 'KIAH', MSP: 'KMSP', DTW: 'KDTW', PHX: 'KPHX',
+  LAS: 'KLAS', CLT: 'KCLT', PHL: 'KPHL', BWI: 'KBWI', DCA: 'KDCA', SAN: 'KSAN',
+  SLC: 'KSLC', PDX: 'KPDX', HNL: 'PHNL', ANC: 'PANC', SNA: 'KSNA', TPA: 'KTPA',
+  DAL: 'KDAL', MDW: 'KMDW', FLL: 'KFLL', BDL: 'KBDL',
+  LHR: 'EGLL', LGW: 'EGKK', STN: 'EGSS', EDI: 'EGPH', GLA: 'EGPF',
+  CDG: 'LFPG', ORY: 'LFPO', NCE: 'LFMN', AMS: 'EHAM', BRU: 'EBBR', CRL: 'EBCI', LGG: 'EBLG',
+  FRA: 'EDDF', MUC: 'EDDM', BER: 'EDDB', DUS: 'EDDL', HAM: 'EDDH',
+  IST: 'LTFM', MAD: 'LEMD', BCN: 'LEBL', LIS: 'LPPT',
+  FCO: 'LIRF', MXP: 'LIMC', LIN: 'LIML', ZRH: 'LSZH', GVA: 'LSGG', VIE: 'LOWW',
+  DUB: 'EIDW', MAN: 'EGCC', KEF: 'BIKF', CPH: 'EKCH', OSL: 'ENGM', ARN: 'ESSA',
+  HEL: 'EFHK', WAW: 'EPWA', PRG: 'LKPR', ATH: 'LGAV',
+  DXB: 'OMDB', DOH: 'OTHH', AUH: 'OMAA', RUH: 'OERK', JED: 'OEJN', TLV: 'LLBG',
+  AMM: 'OJAI', CAI: 'HECA',
+  HND: 'RJTT', NRT: 'RJAA', KIX: 'RJBB', ITM: 'RJOO', NGO: 'RJGG', FUK: 'RJFF',
+  CTS: 'RJCC', SDJ: 'RJSS', OKA: 'ROAH',
+  SIN: 'WSSS', HKG: 'VHHH', TPE: 'RCTP', KHH: 'RCKH', ICN: 'RKSI', GMP: 'RKSS',
+  PVG: 'ZSPD', PEK: 'ZBAA', PKX: 'ZBAD', CAN: 'ZGGG', BKK: 'VTBS', KUL: 'WMKK',
+  MNL: 'RPLL', CGK: 'WIII', DPS: 'WADD', SGN: 'VVTS', HAN: 'VVNB', DEL: 'VIDP',
+  BOM: 'VABB', BLR: 'VOBL',
+  SYD: 'YSSY', MEL: 'YMML', BNE: 'YBBN', PER: 'YPPH', AKL: 'NZAA', POM: 'AYPY',
+  HIR: 'AGGH', NAN: 'NFFN',
+  YYZ: 'CYYZ', YVR: 'CYVR', YUL: 'CYUL', YYC: 'CYYC', MEX: 'MMMX', GRU: 'SBGR',
+  GIG: 'SBGL', BOG: 'SKBO', SCL: 'SCEL', LIM: 'SPJC', EZE: 'SAEZ', JNB: 'FAOR',
+  CPT: 'FACT',
+};
+
+interface FlightAwareStats {
+  delayed: number;
+  cancelled: number;
+  usDelayed?: number;
+  usCancelled?: number;
+  fetchedAt: number;
+}
+
+const flightAwareCache = new Map<string, FlightAwareStats>();
+const FLIGHTAWARE_CACHE_TTL_MS = 120_000;
+
+async function fetchFlightAwareStats(target: 'GLOBAL' | string): Promise<FlightAwareStats | null> {
+  const cacheKey = target.toUpperCase();
+  const cached = flightAwareCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < FLIGHTAWARE_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  const icao = cacheKey === 'GLOBAL' || cacheKey === 'US' ? null : IATA_TO_ICAO[cacheKey] || (cacheKey.length === 4 ? cacheKey : null);
+  if (cacheKey !== 'GLOBAL' && cacheKey !== 'US' && !icao) return null;
+
+  const url = icao
+    ? `https://www.flightaware.com/live/cancelled/today/${icao}`
+    : 'https://www.flightaware.com/live/cancelled/';
+
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+
+    const delayAllMatch = html.match(/Total delays today[^:]*:(?:&nbsp;|\s)*([\d,]+)/i);
+    const cancelAllMatch = html.match(/Total cancellations today[^:]*:(?:&nbsp;|\s)*([\d,]+)/i);
+    const delayUsMatch = html.match(/Total delays within, into, or out of the United States today[^:]*:(?:&nbsp;|\s)*([\d,]+)/i);
+    const cancelUsMatch = html.match(/Total cancellations within, into, or out of the United States today[^:]*:(?:&nbsp;|\s)*([\d,]+)/i);
+
+    const parseNum = (m: RegExpMatchArray | null) => (m ? parseInt(m[1].replace(/,/g, ''), 10) : 0);
+
+    const stats: FlightAwareStats = {
+      delayed: parseNum(delayAllMatch),
+      cancelled: parseNum(cancelAllMatch),
+      usDelayed: delayUsMatch ? parseNum(delayUsMatch) : undefined,
+      usCancelled: cancelUsMatch ? parseNum(cancelUsMatch) : undefined,
+      fetchedAt: Date.now(),
+    };
+
+    flightAwareCache.set(cacheKey, stats);
+    if (cacheKey === 'GLOBAL' || cacheKey === 'US') {
+      flightAwareCache.set('GLOBAL', stats);
+      flightAwareCache.set('US', stats);
+    }
+    return stats;
+  } catch {
+    return null;
+  }
+}
+
+function extractReportedFlightCounts(text: string): { delayed?: number; cancelled?: number } {
+  const delayMatch =
+    text.match(/(?:more than|over|nearly|about|~)?\s*([\d,]{2,6})\s+(?:flights?\s+)?delay(?:ed|s)/i) ||
+    text.match(/delay(?:ed|ing)?\s+(?:more than|over|nearly|about)?\s*([\d,]{2,6})\s+flights?/i);
+  const cancelMatch =
+    text.match(/(?:more than|over|nearly|about|~)?\s*([\d,]{2,6})\s+(?:flights?\s+)?cancel(?:led|ed|lations)/i) ||
+    text.match(/cancel(?:led|ed|ing)?\s+(?:more than|over|nearly|about)?\s*([\d,]{2,6})\s+flights?/i);
+
+  return {
+    delayed: delayMatch ? parseInt(delayMatch[1].replace(/,/g, ''), 10) : undefined,
+    cancelled: cancelMatch ? parseInt(cancelMatch[1].replace(/,/g, ''), 10) : undefined,
+  };
+}
+
+function stripHtmlChrome(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
+    .replace(/<header[\s\S]*?<\/header>/gi, ' ')
+    .replace(/<footer[\s\S]*?<\/footer>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseFaaDurationMinutes(durationStr: string): number {
+  if (!durationStr) return 0;
+  const hoursMatch = durationStr.match(/(\d+)\s*hour/i);
+  const minsMatch = durationStr.match(/(\d+)\s*min/i);
+  const hours = hoursMatch ? parseInt(hoursMatch[1], 10) : 0;
+  const mins = minsMatch ? parseInt(minsMatch[1], 10) : 0;
+  if (hours > 0 || mins > 0) {
+    return hours * 60 + mins;
+  }
+  const fallback = durationStr.match(/\d+/);
+  return fallback ? parseInt(fallback[0], 10) : 30;
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+
+async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
+  const polledSources = new Set<string>();
+  const activeFeedKeys = new Set<string>();
+  const recoverySignals: RecoverySignal[] = [];
+  const candidates: LiveFeedCandidate[] = [];
+
+  const browserUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 SkyAlert/2.0';
+  const apiUA = '(SkyAlertAviationMonitor, ops@company-lines.aero)';
+
+  // ------------------------------------------------------------------------
+  // 1. FAA NAS Status API (Ground Stops, Ground Delays, National Stops, Closures)
+  // ------------------------------------------------------------------------
+  try {
+    const faaRes = await fetch('https://nasstatus.faa.gov/api/airport-status-information', {
+      headers: { 'User-Agent': browserUA },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (faaRes.ok) {
+      polledSources.add('FAA_NAS');
+      const faaXml = await faaRes.text();
+
+      // 1a. Ground Stops (<Ground_Stop_List><Program>...)
+      const gsBlocks = [...faaXml.matchAll(/<Program>([\s\S]*?)<\/Program>/g)];
+      for (const block of gsBlocks) {
+        const inner = block[1];
+        const arpt = inner.match(/<ARPT>(.*?)<\/ARPT>/i)?.[1]?.trim();
+        const reason = inner.match(/<Reason>(.*?)<\/Reason>/i)?.[1]?.trim() || 'Traffic Management Ground Stop';
+        const endTime = inner.match(/<End_Time>(.*?)<\/End_Time>/i)?.[1]?.trim() || '';
+        if (arpt) {
+          const isNational = /national|nationwide|communication|outage|system/i.test(reason);
+          const key = isNational ? 'FAA_NAS:NATIONAL_STOP' : `FAA_NAS:GS:${arpt}`;
+          activeFeedKeys.add(key);
+          candidates.push({
+            sourceFeedKey: key,
+            headline: isNational
+              ? `FAA Nationwide Ground Stop / National Stop (${arpt}: ${reason})`
+              : `FAA Ground Stop Active at ${arpt} Airport (${reason})`,
+            summary: `FAA Air Traffic Control System Command Center (ATCSCC) enacted a Ground Stop at ${arpt} due to ${reason}.${endTime ? ` Estimated duration until ${endTime}.` : ''} Inbound departures held at origin airports.`,
+            source: 'FAA ATCSCC National Airspace Status',
+            sourceCategory: 'INFRASTRUCTURE',
+            skipGemini: true,
+            overrideEval: {
+              severity: isNational ? 'CRITICAL' : 'HIGH',
+              priorityScore: isNational ? 96 : 78,
+              estimatedDelayedFlights: isNational ? 6500 : 260,
+              estimatedCancelledFlights: isNational ? 950 : 35,
+              avgDelayMinutes: isNational ? 165 : 65,
+              impactedAirports: isNational
+                ? ['ATL', 'ORD', 'JFK', 'EWR', 'LAX', 'DFW', 'DEN', 'SFO', 'MIA', 'BOS']
+                : [arpt],
+              impactedFIRs: [isNational ? 'FAA National Airspace System (All ARTCCs)' : 'FAA ATCSCC National Airspace'],
+              primaryCorridors: ['North America Trunk Network'],
+              recommendedAction: `Hold departures bound for ${arpt} per FAA ATCSCC Ground Stop advisory. Monitor release updates.`,
+              notamCode: isNational ? 'FAA-NATL-GS' : `FAA-${arpt}-GS`,
+            },
+          });
+        }
+      }
+
+      // 1b. Ground Delay Programs (<Ground_Delay_List><Ground_Delay>...)
+      const gdpBlocks = [...faaXml.matchAll(/<Ground_Delay>([\s\S]*?)<\/Ground_Delay>/g)];
+      for (const block of gdpBlocks) {
+        const inner = block[1];
+        const arpt = inner.match(/<ARPT>(.*?)<\/ARPT>/i)?.[1]?.trim();
+        const reason = inner.match(/<Reason>(.*?)<\/Reason>/i)?.[1]?.trim() || 'Volume / Weather Flow';
+        const avgStr = inner.match(/<Avg>(.*?)<\/Avg>/i)?.[1]?.trim() || '30 minutes';
+        const maxStr = inner.match(/<Max>(.*?)<\/Max>/i)?.[1]?.trim() || '';
+        const avgMins = parseFaaDurationMinutes(avgStr);
+
+        if (arpt && avgMins >= 20) {
+          const key = `FAA_NAS:GDP:${arpt}`;
+          activeFeedKeys.add(key);
+          const isCritical = avgMins >= 120;
+          const isHigh = avgMins >= 45;
+          candidates.push({
+            sourceFeedKey: key,
+            headline: `FAA Ground Delay Program at ${arpt}: Avg +${avgMins} mins (${reason})`,
+            summary: `FAA ATCSCC issued a Ground Delay Program for ${arpt} (${reason}). Average delay: ${avgStr}${maxStr ? `, Max delay: ${maxStr}` : ''}.`,
+            source: 'FAA ATCSCC National Airspace Status',
+            sourceCategory: 'INFRASTRUCTURE',
+            skipGemini: true,
+            overrideEval: {
+              severity: isCritical ? 'CRITICAL' : isHigh ? 'HIGH' : 'MEDIUM',
+              priorityScore: isCritical ? 84 : isHigh ? 68 : 54,
+              estimatedDelayedFlights: Math.max(75, Math.round(avgMins * 3.8)),
+              estimatedCancelledFlights: Math.round(avgMins * 0.35),
+              avgDelayMinutes: avgMins,
+              impactedAirports: [arpt],
+              impactedFIRs: ['FAA ATCSCC National Airspace'],
+              primaryCorridors: ['North America Trunk Network'],
+              recommendedAction: `Adjust EDCT gate release times and connecting buffers for ${arpt} (${avgStr} average delay).`,
+              notamCode: `FAA-${arpt}-GDP`,
+            },
+          });
+        }
+      }
+
+      // 1c. General Arrival/Departure Delay Info (<Arrival_Departure_Delay_List><Delay>...)
+      // Captures critical national advisories such as "OTHER: NATIONAL STOP" with multi-hour departure holds!
+      const adDelayBlocks = [...faaXml.matchAll(/<Delay>([\s\S]*?)<\/Delay>/g)];
+      for (const block of adDelayBlocks) {
+        const inner = block[1];
+        const arpt = inner.match(/<ARPT>(.*?)<\/ARPT>/i)?.[1]?.trim();
+        const reason = inner.match(/<Reason>(.*?)<\/Reason>/i)?.[1]?.trim() || 'Flow Delay';
+        const minStr = inner.match(/<Min>(.*?)<\/Min>/i)?.[1]?.trim() || '';
+        const maxStr = inner.match(/<Max>(.*?)<\/Max>/i)?.[1]?.trim() || '';
+        const trend = inner.match(/<Trend>(.*?)<\/Trend>/i)?.[1]?.trim() || '';
+        const delayType = inner.match(/<Arrival_Departure[^>]*Type="([^"]+)"/i)?.[1]?.trim() || 'Departure';
+        const maxMins = parseFaaDurationMinutes(maxStr || minStr);
+        const minMins = parseFaaDurationMinutes(minStr || maxStr);
+        const avgMins = Math.round((maxMins + minMins) / 2) || maxMins;
+
+        if (!arpt) continue;
+        const isNationalStop = /national\s*stop|nationwide|communication|telecom|atc\s*outage|system\s*outage/i.test(reason);
+
+        if (isNationalStop || avgMins >= 45) {
+          const key = isNationalStop ? `FAA_NAS:NATIONAL_STOP:${arpt}` : `FAA_NAS:AD_DELAY:${arpt}`;
+          activeFeedKeys.add(key);
+          const isCritical = isNationalStop || avgMins >= 120;
+          candidates.push({
+            sourceFeedKey: key,
+            headline: isNationalStop
+              ? `FAA NATIONAL STOP Active — ${arpt} ${delayType} Delays ${maxStr || `${avgMins}m`} (${reason})`
+              : `FAA Major ${delayType} Delay at ${arpt}: ${minStr}–${maxStr} (${reason})`,
+            summary: `FAA NAS reports ${delayType.toLowerCase()} delays at ${arpt} due to "${reason}". Delay window: ${minStr} to ${maxStr}${trend ? ` (${trend})` : ''}.`,
+            source: 'FAA ATCSCC National Airspace Status',
+            sourceCategory: 'INFRASTRUCTURE',
+            skipGemini: true,
+            overrideEval: {
+              severity: isCritical ? 'CRITICAL' : 'HIGH',
+              priorityScore: isNationalStop ? 97 : isCritical ? 86 : 70,
+              estimatedDelayedFlights: isNationalStop ? 7500 : Math.max(160, Math.round(avgMins * 4.2)),
+              estimatedCancelledFlights: isNationalStop ? 1200 : Math.round(avgMins * 0.45),
+              avgDelayMinutes: avgMins,
+              impactedAirports: isNationalStop
+                ? Array.from(new Set([arpt, 'ATL', 'ORD', 'JFK', 'EWR', 'LAX', 'DFW', 'DEN', 'SFO', 'MIA']))
+                : [arpt],
+              impactedFIRs: [
+                isNationalStop
+                  ? 'FAA National Airspace System (All CONUS ARTCCs)'
+                  : 'FAA ATCSCC National Airspace',
+              ],
+              primaryCorridors: isNationalStop
+                ? ['US Domestic Trunk Network', 'North Atlantic Tracks (NAT)', 'Transpacific (PACOTS)']
+                : ['North America Trunk Network'],
+              recommendedAction: isNationalStop
+                ? `CRITICAL FAA NATIONAL STOP: Monitor nationwide EDCT release bulletins and ATC communications recovery at ${arpt} & US hubs.`
+                : `Adjust crew legality, fuel uplift, and slot coordination for ${arpt} (${maxStr} max delay).`,
+              notamCode: isNationalStop ? `FAA-NATL-STOP-${arpt}` : `FAA-${arpt}-DLY`,
+            },
+          });
+        }
+      }
+
+      // 1d. Airport Closures (Strictly genuine commercial closures — ignore routine GA/PPR/curfew NOTAMs)
+      const closureListMatch = faaXml.match(/<Airport_Closure_List>([\s\S]*?)<\/Airport_Closure_List>/i);
+      if (closureListMatch) {
+        const arptMatches = [...closureListMatch[1].matchAll(/<Airport><ARPT>(.*?)<\/ARPT><Reason>(.*?)<\/Reason>/g)];
+        for (const match of arptMatches) {
+          const arpt = match[1].trim();
+          const reason = match[2].replace(/!/g, '').trim();
+          const upperReason = reason.toUpperCase();
+
+          // Filter routine General Aviation (GA), Non-Scheduled, PPR, and nightly noise-abatement curfews
+          const isRoutineOrGaOnly =
+            upperReason.includes('CLSD DLY') ||
+            upperReason.includes('NON SKED') ||
+            upperReason.includes('TRANSIENT GA') ||
+            upperReason.includes('GA ACFT') ||
+            upperReason.includes('PPR') ||
+            !MAJOR_AIRPORT_CODES.has(arpt);
+
+          if (isRoutineOrGaOnly) continue;
+
+          // Diversion closures indicate hub saturation during major disruptions (NOT full runway shutdown)
+          const isDiversionCap = upperReason.includes('CLSD TO DIVERSION');
+          const key = isDiversionCap ? `FAA_NAS:DIVCAP:${arpt}` : `FAA_NAS:CLSD:${arpt}`;
+          activeFeedKeys.add(key);
+
+          candidates.push({
+            sourceFeedKey: key,
+            headline: isDiversionCap
+              ? `FAA Diversion Capacity Closure at ${arpt} Airport`
+              : `FAA Emergency Airport Closure at ${arpt}`,
+            summary: isDiversionCap
+              ? `FAA ATCSCC reports ${arpt} is closed to diversion aircraft due to apron/airspace saturation ("${reason}"). Alternate hubs required.`
+              : `FAA ATCSCC reports unscheduled commercial airport closure at major hub ${arpt}. Notice: "${reason}". Inbound flights holding or diverting.`,
+            source: 'FAA ATCSCC National Airspace Status',
+            sourceCategory: 'INFRASTRUCTURE',
+            skipGemini: true,
+            overrideEval: {
+              severity: isDiversionCap ? 'HIGH' : 'CRITICAL',
+              priorityScore: isDiversionCap ? 72 : 88,
+              estimatedDelayedFlights: isDiversionCap ? 190 : 420,
+              estimatedCancelledFlights: isDiversionCap ? 25 : 110,
+              avgDelayMinutes: isDiversionCap ? 65 : 120,
+              impactedAirports: [arpt],
+              impactedFIRs: ['FAA ATCSCC National Airspace'],
+              primaryCorridors: ['North America Trunk Network'],
+              recommendedAction: isDiversionCap
+                ? `Do NOT file ${arpt} as a diversion alternate while capacity NOTAM remains in effect.`
+                : `Divert inbound aircraft and suspend departures to ${arpt} until NOTAM closure is lifted.`,
+              notamCode: `FAA-${arpt}-${isDiversionCap ? 'DIVCAP' : 'CLSD'}`,
+            },
+          });
+        }
+      }
+    }
+  } catch (err: unknown) {
+    logErrorOnce('FAA_FEED_ERROR', `FAA feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // ------------------------------------------------------------------------
+  // 2. Hong Kong Observatory Active Weather Warnings (NOT whatsnew PR blog)
+  // ------------------------------------------------------------------------
+  try {
+    const hkoRes = await fetch('https://rss.weather.gov.hk/rss/WeatherWarningSummaryv2.xml', {
+      headers: { 'User-Agent': browserUA },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (hkoRes.ok) {
+      polledSources.add('HKO_WARNINGS');
+      const xml = await hkoRes.text();
+      const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
+      for (const item of items) {
+        const title = item[1].match(/<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/title>/i)?.[1]?.trim() || '';
+        const desc = item[1].match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i)?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || '';
+        const lowerTitle = title.toLowerCase();
+
+        // Only emit alert on severe aviation warnings (Typhoon/Tropical Cyclone Signal, Black/Red Rainstorm, Gale/Storm)
+        const isActiveSevereWarning =
+          !lowerTitle.includes('no warning in force') &&
+          (lowerTitle.includes('typhoon') ||
+            lowerTitle.includes('tropical cyclone') ||
+            lowerTitle.includes('signal no. 8') ||
+            lowerTitle.includes('signal no. 9') ||
+            lowerTitle.includes('signal no. 10') ||
+            lowerTitle.includes('gale') ||
+            lowerTitle.includes('storm') ||
+            lowerTitle.includes('black rainstorm') ||
+            lowerTitle.includes('red rainstorm'));
+
+        if (isActiveSevereWarning) {
+          const isExtreme =
+            lowerTitle.includes('signal no. 8') ||
+            lowerTitle.includes('signal no. 9') ||
+            lowerTitle.includes('signal no. 10') ||
+            lowerTitle.includes('black rainstorm') ||
+            lowerTitle.includes('typhoon');
+          const key = `HKO_WARNINGS:${title.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 40)}`;
+          activeFeedKeys.add(key);
+          candidates.push({
+            sourceFeedKey: key,
+            headline: `Hong Kong Observatory Severe Warning: ${title}`,
+            summary: `${desc.slice(0, 300)} — Chek Lap Kok (HKG) airport operations and Pearl River Delta air corridors affected.`,
+            source: 'Hong Kong Observatory (HKO Warnings)',
+            sourceCategory: 'METEOROLOGY',
+            skipGemini: true,
+            overrideEval: {
+              severity: isExtreme ? 'CRITICAL' : 'HIGH',
+              priorityScore: isExtreme ? 86 : 68,
+              estimatedDelayedFlights: isExtreme ? 650 : 210,
+              estimatedCancelledFlights: isExtreme ? 240 : 40,
+              avgDelayMinutes: isExtreme ? 135 : 60,
+              impactedAirports: ['HKG'],
+              impactedFIRs: ['VHHK Hong Kong FIR'],
+              primaryCorridors: ['Pearl River Delta / South China Sea'],
+              recommendedAction: 'Monitor HKG runway crosswinds, windshear alerts, and holding fuel requirements.',
+              notamCode: 'HKO-WARN-HKG',
+            },
+          });
+        }
+      }
+    }
+  } catch (err: unknown) {
+    logErrorOnce('HKO_FEED_ERROR', `HKO feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // ------------------------------------------------------------------------
+  // 3. NOAA National Hurricane Center (Atlantic, East Pacific, Central Pacific)
+  // ------------------------------------------------------------------------
+  const nhcUrls = [
+    { url: 'https://www.nhc.noaa.gov/index-at.xml', basin: 'Atlantic', keyPrefix: 'NOAA_NHC_AT' },
+    { url: 'https://www.nhc.noaa.gov/index-ep.xml', basin: 'Eastern Pacific', keyPrefix: 'NOAA_NHC_EP' },
+    { url: 'https://www.nhc.noaa.gov/index-cp.xml', basin: 'Central Pacific', keyPrefix: 'NOAA_NHC_CP' },
+  ];
+
+  for (const nhc of nhcUrls) {
+    try {
+      const nhcRes = await fetch(nhc.url, {
+        headers: { 'User-Agent': browserUA },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (nhcRes.ok) {
+        polledSources.add(nhc.keyPrefix);
+        const xml = await nhcRes.text();
+        const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
+        for (const item of items) {
+          const title = item[1].match(/<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/title>/i)?.[1]?.trim() || '';
+          const desc = item[1].match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i)?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || '';
+          const lower = title.toLowerCase();
+
+          if (
+            title &&
+            !lower.includes('there are no tropical cyclones') &&
+            (lower.includes('hurricane') ||
+              lower.includes('tropical storm') ||
+              lower.includes('typhoon') ||
+              lower.includes('tropical depression'))
+          ) {
+            const key = `${nhc.keyPrefix}:${title.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 40)}`;
+            activeFeedKeys.add(key);
+            candidates.push({
+              sourceFeedKey: key,
+              headline: `NOAA National Hurricane Center (${nhc.basin}): ${title}`,
+              summary: `${desc.slice(0, 320)} — Oceanic tracks and coastal hubs monitoring storm surge and convective closures.`,
+              source: `NOAA NHC (${nhc.basin})`,
+              sourceCategory: 'METEOROLOGY',
+              skipGemini: true,
+            });
+            break;
+          }
+        }
+      }
+    } catch (err: unknown) {
+      logErrorOnce('NOAA_NHC_FEED_ERROR', `NOAA NHC feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // 4. GDACS (UN/EC Global Disasters - Strictly EQ/TC/VO/TS Orange/Red or EQ >=5.5 within 72h)
+  // ------------------------------------------------------------------------
+  try {
+    const gdacsRes = await fetch('https://www.gdacs.org/xml/rss.xml', {
+      headers: { 'User-Agent': browserUA },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (gdacsRes.ok) {
+      polledSources.add('GDACS');
+      const xml = await gdacsRes.text();
+      const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
+      const nowMs = Date.now();
+      const maxAgeMs = 72 * 60 * 60 * 1000;
+
+      for (const it of items) {
+        const block = it[1];
+        const eventType = (block.match(/<gdacs:eventtype>(.*?)<\/gdacs:eventtype>/i)?.[1] || '').trim().toUpperCase();
+        const alertLevel = (block.match(/<gdacs:alertlevel>(.*?)<\/gdacs:alertlevel>/i)?.[1] || '').trim();
+        const eventId = (block.match(/<gdacs:eventid>(.*?)<\/gdacs:eventid>/i)?.[1] || '').trim();
+        const pubDateStr = block.match(/<pubDate>(.*?)<\/pubDate>/i)?.[1]?.trim() || '';
+        const pubMs = pubDateStr ? Date.parse(pubDateStr) : nowMs;
+        const title = block.match(/<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/title>/i)?.[1]?.trim() || '';
+        const desc = block.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i)?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || '';
+
+        // Strictly aviation-relevant event types: EQ (Earthquake), TC (Tropical Cyclone), VO (Volcano), TS (Tsunami). Skip DR (Drought) & WF (routine).
+        if (!['EQ', 'TC', 'VO', 'TS'].includes(eventType)) continue;
+        if (!Number.isNaN(pubMs) && nowMs - pubMs > maxAgeMs) continue;
+
+        const magMatch = title.match(/M\s*(\d+(?:\.\d+)?)/i);
+        const mag = magMatch ? parseFloat(magMatch[1]) : 0;
+        const isOrangeOrRed = alertLevel === 'Orange' || alertLevel === 'Red';
+        const isSignificant = isOrangeOrRed || (eventType === 'EQ' && mag >= 5.5) || eventType === 'VO' || eventType === 'TS';
+
+        if (!isSignificant || title.length < 10) continue;
+
+        const key = `GDACS:${eventType}:${eventId || title.slice(0, 30).replace(/\W+/g, '_')}`;
+        activeFeedKeys.add(key);
+
+        const category: IngestedNewsItem['sourceCategory'] =
+          eventType === 'VO' ? 'VOLCANO_VAAC' : eventType === 'EQ' || eventType === 'TS' ? 'EARTHQUAKE_SEISMIC' : 'METEOROLOGY';
+
+        candidates.push({
+          sourceFeedKey: key,
+          headline: `GDACS ${alertLevel} Alert: ${title}`,
+          summary: `${desc} (UN / European Commission GDACS Coordination Bulletin).`,
+          source: 'GDACS Disaster Alert & Coordination System (UN/EC)',
+          sourceCategory: category,
+          skipGemini: true,
+          publishedAt: !Number.isNaN(pubMs) ? new Date(pubMs).toISOString() : undefined,
+        });
+
+        if (candidates.filter((c) => c.sourceFeedKey.startsWith('GDACS:')).length >= 3) break;
+      }
+    }
+  } catch (err: unknown) {
+    logErrorOnce('GDACS_FEED_ERROR', `GDACS live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // ------------------------------------------------------------------------
+  // 5. USGS Real-time Seismology (M5.5+ globally OR M4.8+ Japan/Major Hub regions)
+  // ------------------------------------------------------------------------
   try {
     const usgsRes = await fetch('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson', {
+      headers: { 'User-Agent': browserUA },
       signal: AbortSignal.timeout(6000),
     });
     if (usgsRes.ok) {
+      polledSources.add('USGS');
       const data = await usgsRes.json();
       const features: Array<{
-        properties?: { place?: string; mag?: number; time?: number; url?: string };
+        id?: string;
+        properties?: { place?: string; mag?: number; time?: number; tsunami?: number };
         geometry?: { coordinates?: number[] };
       }> = data.features || [];
 
-      // Prioritize earthquakes in Japan or coastal Honshu / Miyako / Noto
-      const japanQuakes = features.filter((f) => {
-        const place = (f.properties?.place || '').toLowerCase();
+      const significantQuakes = features.filter((f) => {
+        const mag = f.properties?.mag || 0;
         const coords = f.geometry?.coordinates || [];
-        const lon = coords[0] || 0;
-        const lat = coords[1] || 0;
-        const isJapanPlace = place.includes('japan') || place.includes('honshu') || place.includes('miyako') || place.includes('noto') || place.includes('hokkaido') || place.includes('honmachi');
-        const isJapanCoords = lat >= 24 && lat <= 46 && lon >= 122 && lon <= 150;
-        return isJapanPlace || isJapanCoords;
+        const lon = coords[0] ?? 0;
+        const lat = coords[1] ?? 0;
+        const place = (f.properties?.place || '').toLowerCase();
+        const inJapan =
+          place.includes('japan') ||
+          place.includes('honshu') ||
+          place.includes('hokkaido') ||
+          place.includes('kyushu') ||
+          (lat >= 24 && lat <= 46 && lon >= 122 && lon <= 150);
+
+        // Japan >= 4.8 or Global >= 5.5
+        return (inJapan && mag >= 4.8) || mag >= 5.5;
       });
 
-      const quakesToProcess = japanQuakes.length > 0 ? japanQuakes : features.filter((f) => (f.properties?.mag || 0) >= 5.0);
+      for (const quake of significantQuakes.slice(0, 3)) {
+        const mag = quake.properties?.mag || 5.5;
+        const place = quake.properties?.place || 'Pacific Seismic Zone';
+        const coords = quake.geometry?.coordinates || [];
+        const lon = coords[0];
+        const lat = coords[1];
+        const region = mapSeismicRegionToHubs(place, lat, lon);
+        if (region.airports.length === 0 && mag < 6.0) continue;
 
-      for (const quake of quakesToProcess.slice(0, 2)) {
-        const mag = quake.properties?.mag || 4.8;
-        const place = quake.properties?.place || 'Honshu Coastal Region, Japan';
         const quakeTime = new Date(quake.properties?.time || Date.now()).toISOString();
+        const key = `USGS:${quake.id || `${mag.toFixed(1)}_${place.slice(0, 20).replace(/\W+/g, '_')}`}`;
+        activeFeedKeys.add(key);
 
-        const headline = `M${mag.toFixed(1)} Earthquake Strikes ${place}: Emergency Runway Inspection Ground Holds Enacted`;
-        const summary = `USGS Seismological Network recorded M${mag.toFixed(1)} seismic activity at ${place} (${new Date(quakeTime).toUTCString()}). Japan Civil Aviation Bureau (JCAB) and airport operators initiated emergency runway laser scanning across Tokyo Haneda (HND), Narita (NRT), Sendai (SDJ), and Kansai (KIX). All Nippon Airways (ANA) and Japan Airlines (JAL) flights subject to precautionary departure gate holds.`;
+        const isMajor = mag >= 6.5 || quake.properties?.tsunami === 1;
+        const isStrong = mag >= 5.7;
 
-        const evaluatedItem = await evaluateIncomingNews(
-          headline,
-          summary,
-          'USGS Seismological Network & JCAB Japan',
-          'EARTHQUAKE_SEISMIC'
-        );
-        newItems.push(evaluatedItem);
+        candidates.push({
+          sourceFeedKey: key,
+          headline: `M${mag.toFixed(1)} Earthquake — ${place}`,
+          summary: `USGS Seismological Network recorded a M${mag.toFixed(1)} earthquake at ${place} (${new Date(quakeTime).toUTCString()}). Nearby aviation authorities evaluating runway and terminal safety.`,
+          source: 'USGS Seismological Network',
+          sourceCategory: 'EARTHQUAKE_SEISMIC',
+          skipGemini: true,
+          publishedAt: quakeTime,
+          overrideEval: {
+            severity: isMajor ? 'CRITICAL' : isStrong ? 'HIGH' : 'MEDIUM',
+            priorityScore: isMajor ? 92 : isStrong ? 74 : 56,
+            estimatedDelayedFlights: isMajor ? 1100 : isStrong ? 360 : 85,
+            estimatedCancelledFlights: isMajor ? 240 : isStrong ? 55 : 10,
+            avgDelayMinutes: isMajor ? 150 : isStrong ? 80 : 35,
+            impactedAirports: region.airports,
+            impactedFIRs: region.firs,
+            primaryCorridors: region.corridors,
+            recommendedAction: 'Monitor regional airport runway inspection advisories and verify alternate fuel reserves.',
+            notamCode: `USGS-M${mag.toFixed(1)}`,
+          },
+        });
       }
     }
   } catch (err: unknown) {
-    logErrorOnce('USGS_FEED_ERROR', `USGS feed fetch skipped: ${err instanceof Error ? err.message : String(err)}`);
+    logErrorOnce('USGS_FEED_ERROR', `USGS feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 2. FAA NAS Airport Status API (Airport closures & Ground Stops)
+  // ------------------------------------------------------------------------
+  // 6. NOAA NWS Severe Hub Weather Alerts (US Major Hubs Only, Aviation Hazards Only)
+  // ------------------------------------------------------------------------
   try {
-    const faaRes = await fetch('https://nasstatus.faa.gov/api/airport-status-information', {
+    const nwsRes = await fetch('https://api.weather.gov/alerts/active?status=actual&severity=Extreme,Severe', {
+      headers: {
+        'User-Agent': apiUA,
+        Accept: 'application/geo+json',
+      },
       signal: AbortSignal.timeout(6000),
     });
-    if (faaRes.ok) {
-      const faaText = await faaRes.text();
-      const arptMatches = [...faaText.matchAll(/<Airport><ARPT>(.*?)<\/ARPT><Reason>(.*?)<\/Reason>/g)];
-      for (const match of arptMatches.slice(0, 2)) {
-        const arpt = match[1];
-        const reason = match[2].replace(/!/g, '').trim();
-        const headline = `FAA Command Center: Operational Runway Ground Closure at ${arpt} Airport`;
-        const summary = `FAA Air Traffic Control System Command Center (ATCSCC) reports operational stoppage at ${arpt}. Advisory notice: "${reason}". Inbound airborne traffic holding or rerouted.`;
-        const evaluatedItem = await evaluateIncomingNews(
-          headline,
-          summary,
-          'FAA ATCSCC National Airspace Status',
-          'INFRASTRUCTURE'
-        );
-        newItems.push(evaluatedItem);
+    if (nwsRes.ok) {
+      polledSources.add('NWS_HUBS');
+      const nwsData = await nwsRes.json();
+      const features: Array<{
+        id?: string;
+        properties?: {
+          id?: string;
+          event?: string;
+          headline?: string;
+          areaDesc?: string;
+          severity?: string;
+          sent?: string;
+        };
+      }> = nwsData.features || [];
+
+      const hubCountyKeywords: Array<{ kw: string; hub: string }> = [
+        { kw: 'cook', hub: 'ORD' },
+        { kw: 'fulton', hub: 'ATL' },
+        { kw: 'clayton', hub: 'ATL' },
+        { kw: 'queens', hub: 'JFK' },
+        { kw: 'essex', hub: 'EWR' },
+        { kw: 'tarrant', hub: 'DFW' },
+        { kw: 'dallas', hub: 'DFW' },
+        { kw: 'denver', hub: 'DEN' },
+        { kw: 'los angeles', hub: 'LAX' },
+        { kw: 'san mateo', hub: 'SFO' },
+        { kw: 'king', hub: 'SEA' },
+        { kw: 'miami-dade', hub: 'MIA' },
+        { kw: 'harris', hub: 'IAH' },
+        { kw: 'hennepin', hub: 'MSP' },
+        { kw: 'wayne', hub: 'DTW' },
+        { kw: 'suffolk', hub: 'BOS' },
+        { kw: 'maricopa', hub: 'PHX' },
+        { kw: 'orange', hub: 'MCO' },
+        { kw: 'clark', hub: 'LAS' },
+      ];
+
+      const aviationHazardEvents = [
+        'tornado warning',
+        'hurricane warning',
+        'typhoon warning',
+        'blizzard warning',
+        'ice storm warning',
+        'severe thunderstorm warning',
+        'extreme wind warning',
+        'ashfall warning',
+        'tropical storm warning',
+      ];
+
+      let nwsCount = 0;
+      for (const feat of features) {
+        const props = feat.properties;
+        if (!props?.event) continue;
+        const evtLower = props.event.toLowerCase();
+        if (!aviationHazardEvents.some((h) => evtLower.includes(h))) continue;
+
+        const areaLower = (props.areaDesc || '').toLowerCase();
+        const matchedHub = hubCountyKeywords.find((m) => areaLower.includes(m.kw));
+        if (!matchedHub) continue;
+
+        const key = `NWS_HUBS:${(props.id || props.event + matchedHub.hub).slice(-32)}`;
+        activeFeedKeys.add(key);
+
+        const isExtreme = props.severity === 'Extreme' || evtLower.includes('tornado') || evtLower.includes('hurricane');
+        candidates.push({
+          sourceFeedKey: key,
+          headline: `NOAA NWS ${props.event} Impacting ${matchedHub.hub} Terminal Area`,
+          summary: `${props.headline || props.event} affecting ${props.areaDesc?.slice(0, 180)}. Potential ground stops, de-icing queues, and convective diversions at ${matchedHub.hub}.`,
+          source: 'NOAA National Weather Service (NWS)',
+          sourceCategory: 'METEOROLOGY',
+          skipGemini: true,
+          publishedAt: props.sent,
+          overrideEval: {
+            severity: isExtreme ? 'CRITICAL' : 'HIGH',
+            priorityScore: isExtreme ? 84 : 68,
+            estimatedDelayedFlights: isExtreme ? 420 : 180,
+            estimatedCancelledFlights: isExtreme ? 95 : 30,
+            avgDelayMinutes: isExtreme ? 95 : 55,
+            impactedAirports: [matchedHub.hub],
+            impactedFIRs: ['FAA US Hub Airspace'],
+            primaryCorridors: ['US Domestic & Transatlantic'],
+            recommendedAction: `Monitor ramp lightning/wind holds and departure spacing at ${matchedHub.hub}.`,
+            notamCode: `NWS-${matchedHub.hub}`,
+          },
+        });
+        nwsCount++;
+        if (nwsCount >= 2) break;
       }
     }
   } catch (err: unknown) {
-    logErrorOnce('FAA_FEED_ERROR', `FAA feed fetch skipped: ${err instanceof Error ? err.message : String(err)}`);
+    logErrorOnce('NWS_FEED_ERROR', `NWS live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 3. SimpleFlying Aviation News (Live airline operations & fleet safety directives)
+  // ------------------------------------------------------------------------
+  // 7. Japan Meteorological Agency (JMA EqVol - Skip routine scheduled ashfall)
+  // ------------------------------------------------------------------------
   try {
-    const sfRes = await fetch('https://simpleflying.com/feed/', {
+    const jmaRes = await fetch('https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml', {
+      headers: { 'User-Agent': browserUA },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (jmaRes.ok) {
+      polledSources.add('JMA_EQVOL');
+      const xml = await jmaRes.text();
+      const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)];
+      for (const entry of entries.slice(0, 8)) {
+        const title = entry[1].match(/<title>(.*?)<\/title>/i)?.[1]?.trim() || '';
+        const content = entry[1].match(/<content[^>]*>([\s\S]*?)<\/content>/i)?.[1]?.replace(/<[^>]+>/g, ' ').trim() || '';
+        const updated = entry[1].match(/<updated>(.*?)<\/updated>/i)?.[1]?.trim();
+
+        // Skip routine scheduled forecasts (定時)
+        if (title.includes('定時')) continue;
+
+        const isActiveEruptionOrTsunami =
+          title.includes('噴火警報') ||
+          title.includes('噴火速報') ||
+          title.includes('津波警報') ||
+          title.includes('大津波警報');
+
+        if (isActiveEruptionOrTsunami) {
+          const isVolcano = title.includes('噴火');
+          const key = `JMA_EQVOL:${title.replace(/\s+/g, '_').slice(0, 30)}`;
+          activeFeedKeys.add(key);
+          candidates.push({
+            sourceFeedKey: key,
+            headline: `JMA Japan Emergency Bulletin: ${title}`,
+            summary: `${content.slice(0, 260)} — Japan Civil Aviation Bureau (JCAB) evaluating Tokyo (HND/NRT) and regional runway/airspace safety.`,
+            source: 'Japan Meteorological Agency (JMA)',
+            sourceCategory: isVolcano ? 'VOLCANO_VAAC' : 'EARTHQUAKE_SEISMIC',
+            skipGemini: true,
+            publishedAt: updated,
+          });
+          break;
+        }
+      }
+    }
+  } catch (err: unknown) {
+    logErrorOnce('JMA_FEED_ERROR', `JMA live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // ------------------------------------------------------------------------
+  // 8. Delta Weather Waivers (Disruption vs Operations Resumed Normalization)
+  // ------------------------------------------------------------------------
+  try {
+    const deltaRes = await fetch('https://news.delta.com/tags/weather-waiver', {
+      headers: { 'User-Agent': browserUA },
       signal: AbortSignal.timeout(6000),
     });
-    if (sfRes.ok) {
-      const xml = await sfRes.text();
-      const items = [...xml.matchAll(/<item>[\s\S]*?<title><!\[CDATA\[(.*?)\]\]><\/title>[\s\S]*?<description><!\[CDATA\[(.*?)\]\]><\/description>/g)];
-      const relevant = items.filter((m) => {
-        const t = (m[1] || '').toLowerCase();
-        return t.includes('737') || t.includes('a350') || t.includes('a321') || t.includes('accident') || t.includes('inspection') || t.includes('collides') || t.includes('ground') || t.includes('ntsb') || t.includes('faa') || t.includes('turn') || t.includes('divert');
-      });
+    if (deltaRes.ok) {
+      polledSources.add('DELTA_WAIVER');
+      const html = await deltaRes.text();
+      // Extract recent article titles from Delta's weather-waiver tag page
+      const headingMatches = [...html.matchAll(/<h[23][^>]*>\s*<a[^>]*>([\s\S]*?)<\/a>\s*<\/h[23]>/gi)];
+      if (headingMatches.length > 0) {
+        const latestHeading = headingMatches[0][1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+        const dateMatch = html.match(/<time[^>]*datetime="([^"]+)"/i)?.[1];
+        const ageMs = dateMatch ? Date.now() - Date.parse(dateMatch) : 0;
+        const isRecent = !dateMatch || (!Number.isNaN(ageMs) && ageMs <= 5 * 24 * 60 * 60 * 1000);
 
-      for (const m of relevant.slice(0, 2)) {
-        const headline = m[1].trim();
-        const rawDesc = m[2].replace(/<[^>]+>/g, '').trim().slice(0, 300);
-        const summary = `${rawDesc} — Airline flight dispatchers and alliance operations desks are tracking airworthiness and schedule impacts.`;
-        const evaluatedItem = await evaluateIncomingNews(
-          headline,
-          summary,
-          'SimpleFlying Airline & Fleet Wire',
-          'IATA_AIRLINE_OPS'
-        );
-        newItems.push(evaluatedItem);
-      }
-    }
-  } catch (err: unknown) {
-    logErrorOnce('SIMPLEFLYING_FEED_ERROR', `SimpleFlying feed fetch skipped: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  // 4. IATA Airspace Information Exchange (AIDX) Bulletins
-  try {
-    const iataHeadline = `IATA Airspace Information Exchange (AIDX): Global Flight Routing & Airway Restriction Bulletin`;
-    const iataSummary = `IATA Operations Directorate issues urgent advisory for 38 international carriers operating transcontinental trunk routes. Tactical route buffers and contingency reserve fuel requirements active across congested international airspace.`;
-    const evaluatedItem = await evaluateIncomingNews(
-      iataHeadline,
-      iataSummary,
-      'IATA Airspace Information Exchange (AIDX)',
-      'IATA_AIRLINE_OPS'
-    );
-    newItems.push(evaluatedItem);
-  } catch (err: unknown) {
-    logErrorOnce('IATA_FEED_ERROR', `IATA bulletin generation skipped: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  return newItems;
-}
-
-const SAMPLE_FEED_POOL = [
-  {
-    headline: 'M7.2 Offshore Honshu Earthquake: Tokyo Haneda (HND) & Narita (NRT) Runways Under Precautionary Inspection',
-    summary: 'Japan Civil Aviation Bureau (JCAB) and JMA order emergency runway surface laser inspection following M7.2 offshore earthquake. ANA and JAL ground stops enacted.',
-    source: 'Japan Civil Aviation Bureau & JMA',
-    category: 'EARTHQUAKE_SEISMIC' as const,
-  },
-  {
-    headline: 'IATA AIDX Emergency Notice: Transcontinental Airspace Corridor Closed; 42 Carriers Enacting Fuel Buffers',
-    summary: 'IATA Airspace Information Exchange warns of 85-minute transcontinental delay ripple affecting 510 long-haul flights due to closed high-altitude airway corridors.',
-    source: 'IATA Airspace Information Exchange (AIDX)',
-    category: 'IATA_AIRLINE_OPS' as const,
-  },
-  {
-    headline: 'Airline Fleet Safety Directive: Emergency Turbine Ultrasonic Inspection Grounds 95 Widebody Aircraft',
-    summary: 'FAA and EASA issue emergency airworthiness directive requiring immediate pylon and fan blade ultrasonic inspections before next cycle flight release.',
-    source: 'FAA ATCSCC & SimpleFlying Fleet Wire',
-    category: 'IATA_AIRLINE_OPS' as const,
-  },
-  {
-    headline: 'M6.8 Off-Miyako Seismic Tremor: Bullet Trains Halted; Sendai & Akita Airports Enact Runway Safety Hold',
-    summary: 'JCAB instructs northeastern regional airports to pause departures until seismic accelerometers verify zero runway foundation displacement.',
-    source: 'JCAB Sendai Airport Office',
-    category: 'EARTHQUAKE_SEISMIC' as const,
-  },
-  {
-    headline: 'IATA Operations Alert: SITA DCS Check-In Server Latency Affects European Flag Carriers',
-    summary: 'SITA reports European departure control database synchronization delay. Airlines deploying manual backup loadsheets; +45 min average departure delay.',
-    source: 'IATA Operations Directorate & SITA',
-    category: 'IATA_AIRLINE_OPS' as const,
-  },
-  {
-    headline: 'Grimsvötn Volcanic Ash Column Ascends to FL360 Drifting Toward North Sea',
-    summary: 'Sub-glacial explosive eruption has generated high-altitude particulate plume entering UK and Norwegian oceanic airspace sectors.',
-    source: 'VAAC London Volcanic Advisory #7',
-    category: 'VOLCANO_VAAC' as const,
-  },
-  {
-    headline: 'Severe Category 4 Hurricane "Helena" Strikes Florida Peninsula',
-    summary: 'Sustained winds 135mph with terminal storm surge. Miami (MIA), Fort Lauderdale (FLL), and Orlando (MCO) enforce FAA Ground Stops.',
-    source: 'National Hurricane Center & FAA ATCSCC',
-    category: 'METEOROLOGY' as const,
-  },
-  {
-    headline: 'Extreme G5 Geomagnetic Solar Radiation Storm Degrades Polar HF Communications',
-    summary: 'Coronal Mass Ejection causes High Frequency radio fadeout and satellite GPS degradation across Arctic cross-polar airways.',
-    source: 'NOAA Space Weather Prediction Center',
-    category: 'METEOROLOGY' as const,
-  },
-  {
-    headline: 'Terminal Baggage Conveyor Motor Thermal Trip at Remote Terminal, Vienna (VIE)',
-    summary: 'Overheated electric motor on belt 3 stopped luggage intake for 16 minutes on regional Munich shuttle flight.',
-    source: 'Station Ramp Service Log (VIE-GND)',
-    category: 'NEWS_WIRE' as const,
-  },
-  {
-    headline: 'Pushback Tug Shear Pin Replaced at Gate B14, Denver (DEN)',
-    summary: 'Routine mechanical replacement on ground tractor delayed single domestic United flight by 11 minutes.',
-    source: 'DEN Ramp Duty Log',
-    category: 'NEWS_WIRE' as const,
-  },
-  {
-    headline: 'Middle East Oceanic Buffer Route Adjustment Triggers 60-Minute En-Route Slots',
-    summary: 'Temporary tactical corridor airway rerouting requires 40-mile radar spacing along Gulf transit corridors.',
-    source: 'ICAO MID Regional NOTAM Office',
-    category: 'NOTAM' as const,
-  },
-];
-
-let feedPoolIndex = 0;
-let feedLoopCounter = 0;
-
-setInterval(async () => {
-  if (!daemonConfig.systemArmed) return;
-  feedLoopCounter++;
-
-  // Every 2 cycles, poll live external feeds (USGS Japan earthquakes, FAA NAS, SimpleFlying, IATA)
-  if (feedLoopCounter % 2 === 0) {
-    try {
-      const liveItems = await pollLiveAviationFeeds();
-      if (liveItems && liveItems.length > 0) {
-        for (const item of liveItems) {
-          if (!newsItems.some((n) => n.id === item.id)) {
-            newsItems.unshift(item);
-            broadcastSSE('NEW_ITEM', {
-              item,
-              stats: calculateDaemonStats(),
+        if (isRecent && latestHeading.length > 10) {
+          if (isRecoveryOrNormalBulletin(latestHeading)) {
+            recoverySignals.push({
+              feedPrefix: 'DELTA_WAIVER',
+              headline: latestHeading,
+              source: 'Delta Air Lines Travel Operations',
+            });
+          } else if (!isNonDisruptionArticle(latestHeading)) {
+            const key = `DELTA_WAIVER:ACTIVE`;
+            activeFeedKeys.add(key);
+            candidates.push({
+              sourceFeedKey: key,
+              headline: `Delta Weather Waiver Active: ${latestHeading}`,
+              summary: `Delta Air Lines issued an active operational travel waiver: "${latestHeading}". Flexible rebooking and schedule adjustments in effect.`,
+              source: 'Delta Air Lines Operations',
+              sourceCategory: 'IATA_AIRLINE_OPS',
+              skipGemini: true,
+              publishedAt: dateMatch,
             });
           }
         }
-        if (newsItems.length > 60) {
-          newsItems.length = 60;
-        }
-        return;
       }
-    } catch (liveErr) {
-      logErrorOnce('LIVE_POLL_INTERVAL_ERR', `Live poll interval notice: ${liveErr instanceof Error ? liveErr.message : String(liveErr)}`);
+    }
+  } catch (err: unknown) {
+    logErrorOnce('DELTA_FEED_ERROR', `Delta waiver feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // ------------------------------------------------------------------------
+  // 9. ICAO/NOAA International SIGMETs (Volcanic Ash / Tropical Cyclones), Smithsonian VAAC & IATA
+  // ------------------------------------------------------------------------
+  const activeVolcanoNames = new Set<string>();
+  try {
+    const smRes = await fetch('https://volcano.si.edu/news/WeeklyVolcanoRSS.xml', {
+      headers: { 'User-Agent': browserUA },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (smRes.ok) {
+      polledSources.add('VOLCANO_SMITHSONIAN');
+      const smXml = await smRes.text();
+      const smTitles = [...smXml.matchAll(/<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/title>/gi)];
+      for (const m of smTitles) {
+        const clean = decodeXmlEntities(m[1]).toLowerCase();
+        const words = clean.split(/[\s,(]+/).filter((w) => w.length >= 4);
+        for (const w of words) activeVolcanoNames.add(w);
+      }
+    }
+  } catch {
+    // Non-fatal cross-verification helper feed
+  }
+
+  try {
+    const isigRes = await fetch('https://aviationweather.gov/api/data/isigmet?format=json', {
+      headers: { 'User-Agent': apiUA },
+      signal: AbortSignal.timeout(5500),
+    });
+    if (isigRes.ok) {
+      polledSources.add('ISIGMET_VAAC');
+      const sigmets = (await isigRes.json()) as Array<{
+        icaoId?: string;
+        firId?: string;
+        firName?: string;
+        hazard?: string;
+        qualifier?: string;
+        base?: number;
+        top?: number;
+        validTimeFrom?: number;
+        validTimeTo?: number;
+        rawSigmet?: string;
+      }>;
+
+      const firToHubs: Record<string, string[]> = {
+        WAAF: ['CGK', 'DPS', 'SIN'],
+        WIIF: ['CGK', 'SIN', 'DPS'],
+        RJTD: ['HND', 'NRT', 'KIX'],
+        RJJJ: ['KIX', 'FUK', 'ICN'],
+        BIRD: ['KEF', 'LHR'],
+        PAZA: ['ANC', 'SEA'],
+        KZAK: ['SFO', 'LAX', 'HNL'],
+        RPHI: ['MNL', 'HKG', 'TPE'],
+        NZZC: ['AKL', 'SYD'],
+        YBBB: ['BNE', 'SYD', 'POM'],
+        AYPY: ['POM', 'BNE'],
+        LIRR: ['FCO', 'MXP'],
+        SKED: ['BOG'],
+        SEFG: ['BOG', 'LIM'],
+        SPIM: ['LIM'],
+        SCEL: ['SCL'],
+        SCEZ: ['SCL'],
+        MMEX: ['MEX'],
+        MHCC: ['MEX', 'BOG'],
+        MPZL: ['BOG'],
+        SABE: ['EZE'],
+        UHPP: ['ANC', 'NRT'],
+      };
+
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const seenSigmetKeys = new Set<string>();
+
+      for (const s of sigmets || []) {
+        const haz = (s.hazard || '').toUpperCase();
+        if (haz !== 'VA' && haz !== 'TC') continue;
+        if (s.validTimeTo && s.validTimeTo < nowEpoch) continue;
+
+        const fir = (s.firId || 'OCEANIC').toUpperCase();
+        const qual = (s.qualifier || (haz === 'VA' ? 'VOLCANIC ASH' : 'TROPICAL CYCLONE')).trim();
+        const key = `ISIGMET_VAAC:${haz}:${fir}:${qual.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 22)}`;
+        if (seenSigmetKeys.has(key)) continue;
+        seenSigmetKeys.add(key);
+        activeFeedKeys.add(key);
+
+        const hubs = firToHubs[fir] || ['SIN', 'HKG'];
+        const flTop = s.top ? `SFC/FL${Math.round(s.top / 100)}` : 'Upper Airspace';
+        const qualWords = qual.toLowerCase().split(/\s+/).filter((w) => w.length >= 4 && !['eruption', 'volcanic', 'mt'].includes(w));
+        const crossVerifiedVolcano =
+          haz === 'VA' && qualWords.some((w) => activeVolcanoNames.has(w));
+
+        candidates.push({
+          sourceFeedKey: key,
+          headline:
+            haz === 'VA'
+              ? `ICAO Volcanic Ash SIGMET: ${qual} (${s.firName || fir})`
+              : `ICAO Tropical Cyclone SIGMET: ${qual} (${s.firName || fir})`,
+          summary: `Active International SIGMET for ${s.firName || fir} (${flTop}). Raw bulletin: "${(s.rawSigmet || '').replace(/\s+/g, ' ').slice(0, 220)}".`,
+          source: 'NOAA / ICAO International SIGMET (VAAC)',
+          sourceCategory: haz === 'VA' ? 'VOLCANO_VAAC' : 'METEOROLOGY',
+          skipGemini: true,
+          verificationStatus: crossVerifiedVolcano ? 'CROSS_VERIFIED' : 'OFFICIAL_PRIMARY',
+          verifiedBy: crossVerifiedVolcano
+            ? ['ICAO / NOAA International SIGMET', 'Smithsonian Global Volcanism Program']
+            : ['ICAO / NOAA International SIGMET'],
+          overrideEval: {
+            severity: haz === 'VA' ? 'HIGH' : 'CRITICAL',
+            priorityScore: haz === 'VA' ? (crossVerifiedVolcano ? 86 : 78) : 84,
+            estimatedDelayedFlights: 0,
+            estimatedCancelledFlights: 0,
+            avgDelayMinutes: haz === 'VA' ? 75 : 110,
+            impactedAirports: hubs,
+            impactedFIRs: [s.firName || `${fir} FIR`],
+            primaryCorridors: ['Asia-Pacific / Oceanic Volcanic Avoidance Corridors'],
+            recommendedAction: `Avoid ${flTop} ash/storm sector in ${s.firName || fir} per ICAO SIGMET.`,
+            notamCode: `SIGMET-${fir}-${haz}`,
+          },
+        });
+        if (seenSigmetKeys.size >= 3) break;
+      }
+    }
+  } catch (err: unknown) {
+    logErrorOnce('ISIGMET_FEED_ERROR', `ICAO SIGMET feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // IATA Operational Pressroom check (strict severe ops triggers only)
+  try {
+    const iataRes = await fetch('https://www.iata.org/en/pressroom/', {
+      headers: { 'User-Agent': browserUA },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (iataRes.ok) {
+      polledSources.add('IATA_ALERTS');
+      const cleanBody = stripHtmlChrome(await iataRes.text());
+      const lowerBody = cleanBody.toLowerCase();
+      const triggerPhrase = [
+        'volcanic ash advisory in effect',
+        'ground stop in effect',
+        'all flights suspended',
+        'airspace closure',
+      ].find((p) => lowerBody.includes(p));
+      if (triggerPhrase && !isNonDisruptionArticle(cleanBody.slice(0, 600))) {
+        const idx = lowerBody.indexOf(triggerPhrase);
+        const key = `IATA_ALERTS:${triggerPhrase.replace(/\W+/g, '_')}`;
+        activeFeedKeys.add(key);
+        candidates.push({
+          sourceFeedKey: key,
+          headline: 'IATA Operational Advisories: Active Airspace Disruption',
+          summary: cleanBody.slice(Math.max(0, idx - 60), Math.min(cleanBody.length, idx + 220)).trim(),
+          source: 'IATA Operational Advisories',
+          sourceCategory: 'IATA_AIRLINE_OPS',
+          verificationStatus: 'OFFICIAL_PRIMARY',
+          verifiedBy: ['IATA Operational Pressroom'],
+        });
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  // ------------------------------------------------------------------------
+  // 10. Live Global Breaking Aviation News Wire (STRICT >=2 Outlet Cross-Verification)
+  // ------------------------------------------------------------------------
+  const newsWireQueries = [
+    {
+      queryKey: 'ATC_GROUND_STOP',
+      url: 'https://news.google.com/rss/search?q=(%22ground+stop%22+OR+%22flights+halted%22+OR+%22airspace+closed%22+OR+%22airspace+closure%22+OR+%22air+traffic+control%22+outage+OR+%22airport+closed%22+OR+%22flights+grounded%22)+(FAA+OR+airport+OR+flights+OR+airline)+when:1d&hl=en-US&gl=US&ceid=US:en',
+    },
+    {
+      queryKey: 'GLOBAL_AIRSPACE_DISASTER',
+      url: 'https://news.google.com/rss/search?q=(%22flights+suspended%22+OR+%22airlines+cancel%22+OR+%22airspace+shut%22+OR+%22ground+stop+lifted%22)+(airport+OR+earthquake+OR+typhoon+OR+hurricane+OR+missile+OR+volcano+OR+FAA)+when:1d&hl=en-US&gl=US&ceid=US:en',
+    },
+    {
+      queryKey: 'AVIATION_STRIKES',
+      url: 'https://news.google.com/rss/search?q=(%22national+strike%22+OR+%22airport+strike%22+OR+%22ATC+strike%22+OR+%22air+traffic+control+strike%22+OR+%22airline+strike%22+OR+%22pilot+strike%22+OR+%22aviation+strike%22+OR+%22cabin+crew+strike%22)+(flights+OR+airport+OR+airspace+OR+cancelled+OR+canceled+OR+halt+OR+grounded)+when:2d&hl=en-US&gl=US&ceid=US:en',
+    },
+    {
+      queryKey: 'AIRPORT_SHUTDOWN_CANCELLATIONS',
+      url: 'https://news.google.com/rss/search?q=(%22halt+commercial+flights%22+OR+%22halt+flights%22+OR+%22all+flights+canceled%22+OR+%22all+flights+cancelled%22+OR+%22most+flights+cancelled%22+OR+%22most+flights+canceled%22+OR+%22air+traffic+shutdown%22+OR+%22flight+shutdown%22)+(airport+OR+strike+OR+airspace+OR+controllers)+when:2d&hl=en-US&gl=US&ceid=US:en',
+    },
+  ];
+
+  // ------------------------------------------------------------------------
+  // 11. Sabre, Amadeus Altéa, Navitaire & SITA PSS / Airline IT Outage Monitor
+  // ------------------------------------------------------------------------
+  const pssItQueries = [
+    {
+      queryKey: 'PSS_GDS_OUTAGE',
+      url: 'https://news.google.com/rss/search?q=(%22Sabre%22+OR+%22Amadeus%22+OR+%22Altea%22+OR+%22Alt%C3%A9a%22+OR+%22Navitaire%22+OR+%22SITA%22)+(airline+OR+airlines+OR+flights+OR+airport+OR+%22check-in%22)+(outage+OR+%22system+down%22+OR+%22IT+outage%22+OR+%22IT+woes%22+OR+manual+OR+delays)+when:3d&hl=en-US&gl=US&ceid=US:en',
+    },
+    {
+      queryKey: 'AIRLINE_IT_SYSTEMS',
+      url: 'https://news.google.com/rss/search?q=(%22system+outage%22+OR+%22IT+outage%22+OR+%22IT+woes%22+OR+%22computer+outage%22+OR+%22check-in+outage%22+OR+%22manual+check-in%22+OR+%22process+passengers+manually%22)+(airline+OR+airlines+OR+flights+OR+airport)+when:2d&hl=en-US&gl=US&ceid=US:en',
+    },
+  ];
+
+  interface WireArticle {
+    title: string;
+    publisher: string;
+    pubMs: number;
+    clusterKey: string;
+    category: IngestedNewsItem['sourceCategory'];
+    feedPrefix: 'NEWS_WIRE' | 'PSS_IT_WIRE';
+    publishers: Set<string>;
+    airportsHint?: string[];
+    isStrikeShutdown?: boolean;
+    firHint?: string;
+    corridorHint?: string;
+  }
+
+  const clusteredWire = new Map<string, WireArticle>();
+  const nowWireMs = Date.now();
+  const maxWireAgeMs = 24 * 60 * 60 * 1000;
+  const maxPssAgeMs = 48 * 60 * 60 * 1000;
+
+  await Promise.allSettled(
+    [
+      ...newsWireQueries.map((q) => ({ ...q, feedPrefix: 'NEWS_WIRE' as const })),
+      ...pssItQueries.map((q) => ({ ...q, feedPrefix: 'PSS_IT_WIRE' as const })),
+    ].map(async (nw) => {
+      try {
+        const res = await fetch(nw.url, {
+          headers: { 'User-Agent': browserUA },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok) return;
+        polledSources.add(nw.feedPrefix);
+        const xml = await res.text();
+        const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
+
+        for (const it of items.slice(0, 15)) {
+          const rawTitle = decodeXmlEntities(it[1].match(/<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/title>/i)?.[1]?.trim() || '');
+          const publisher = decodeXmlEntities(it[1].match(/<source[^>]*>(.*?)<\/source>/i)?.[1]?.trim() || 'Breaking Aviation Wire');
+          const pubDateStr = it[1].match(/<pubDate>(.*?)<\/pubDate>/i)?.[1]?.trim() || '';
+          const pubMs = pubDateStr ? Date.parse(pubDateStr) : nowWireMs;
+
+          if (!rawTitle || rawTitle.length < 15) continue;
+          const isStrikeQuery =
+            nw.queryKey === 'AVIATION_STRIKES' || nw.queryKey === 'AIRPORT_SHUTDOWN_CANCELLATIONS';
+          const ageLimit = nw.feedPrefix === 'PSS_IT_WIRE' || isStrikeQuery ? maxPssAgeMs : maxWireAgeMs;
+          if (!Number.isNaN(pubMs) && nowWireMs - pubMs > ageLimit) continue;
+
+          let cleanTitle = rawTitle;
+          if (publisher) {
+            const pubBase = publisher.split(' - ')[0].trim();
+            const exactSuffix = ` - ${publisher}`;
+            if (cleanTitle.endsWith(exactSuffix)) {
+              cleanTitle = cleanTitle.slice(0, -exactSuffix.length);
+            } else if (pubBase && cleanTitle.includes(` - ${pubBase}`)) {
+              const idx = cleanTitle.lastIndexOf(` - ${pubBase}`);
+              if (idx > 20) cleanTitle = cleanTitle.slice(0, idx);
+            } else {
+              cleanTitle = cleanTitle.replace(/\s+-\s+[^-]+$/, '');
+            }
+          } else {
+            cleanTitle = cleanTitle.replace(/\s+-\s+[^-]+$/, '');
+          }
+          cleanTitle = cleanTitle.trim();
+          const lower = cleanTitle.toLowerCase();
+
+          // Must explicitly concern aviation / flights / airspace / FAA / airports / airline IT
+          const hasAviationContext =
+            lower.includes('faa') ||
+            lower.includes('flight') ||
+            lower.includes('airport') ||
+            lower.includes('airspace') ||
+            lower.includes('airline') ||
+            lower.includes('air traffic') ||
+            lower.includes('ground stop') ||
+            lower.includes('boarding') ||
+            lower.includes('check-in') ||
+            lower.includes('amadeus') ||
+            lower.includes('altea') ||
+            lower.includes('altéa') ||
+            lower.includes('navitaire');
+          if (!hasAviationContext) continue;
+
+          // Strict anti-noise rejection for sports ("Buffalo Sabres"), cinema ("Ramayana Sita"), M&A PR, and old data breaches
+          const pssNoiseMarkers = [
+            'buffalo sabres',
+            'sabre switch',
+            'fencing',
+            'ramayana',
+            'sai pallavi',
+            'acquires ',
+            'acquisition',
+            'to buy ',
+            'deal targets',
+            'come together to put ai',
+            'appoints',
+            'executive leadership',
+            'data breach',
+            'passenger data compromised',
+            'unauthorized access to passenger',
+            'notable improvement',
+            'eu261 compensation',
+            'compensation if your',
+            'refund or new flight',
+            'how to get there instead',
+            'trains are running',
+            'who\'s to blame',
+            'airport armageddon',
+            'metro, trams and buses',
+          ];
+          if (pssNoiseMarkers.some((m) => lower.includes(m))) continue;
+          if (isNonDisruptionArticle(cleanTitle)) continue;
+
+          // Exclude military airstrikes/missile hits from labor-strike queries so they aren't misclassified as union strikes
+          if (isStrikeQuery && (lower.includes('kills ') || lower.includes('deadly ') || lower.includes('houthi') || lower.includes('missile') || lower.includes('iranian proxy'))) {
+            continue;
+          }
+
+          // For PSS_IT_WIRE, enforce explicit operational IT/check-in/boarding disruption terms
+          if (nw.feedPrefix === 'PSS_IT_WIRE') {
+            const hasOpsOutageSignal =
+              lower.includes('outage') ||
+              lower.includes('system down') ||
+              lower.includes('it woes') ||
+              lower.includes('glitch') ||
+              lower.includes('manual') ||
+              lower.includes('check-in') ||
+              lower.includes('boarding') ||
+              lower.includes('grounded') ||
+              lower.includes('delayed') ||
+              lower.includes('halted');
+            if (!hasOpsOutageSignal) continue;
+          }
+
+          const isRecovery = isRecoveryOrNormalBulletin(cleanTitle);
+          if (isRecovery) {
+            recoverySignals.push({
+              feedPrefix: nw.feedPrefix,
+              headline: cleanTitle,
+              source: publisher,
+            });
+            continue;
+          }
+
+          // Cluster stories by major incident so multiple outlets merge into ONE cross-verified alert
+          let clusterKey = '';
+          let category: IngestedNewsItem['sourceCategory'] = 'NEWS_WIRE';
+          let airportsHint: string[] | undefined;
+          let isStrikeShutdown = false;
+          let firHint: string | undefined;
+          let corridorHint: string | undefined;
+
+          const isExplicitNationwide =
+            lower.includes('nationwide') ||
+            lower.includes('national stop') ||
+            lower.includes('all u.s.') ||
+            lower.includes('all us ') ||
+            lower.includes('across us') ||
+            lower.includes('across u.s.') ||
+            lower.includes('across the u.s.') ||
+            lower.includes('across the country');
+
+          const isLaborStrikeOrShutdown =
+            isStrikeQuery ||
+            lower.includes('national strike') ||
+            lower.includes('airport strike') ||
+            lower.includes('airline strike') ||
+            lower.includes('atc strike') ||
+            lower.includes('air traffic control strike') ||
+            lower.includes('pilot strike') ||
+            lower.includes('cabin crew strike') ||
+            (lower.includes('strike') && (lower.includes('flight') || lower.includes('airport') || lower.includes('air traffic') || lower.includes('skeyes')));
+
+          if (isLaborStrikeOrShutdown && nw.feedPrefix !== 'PSS_IT_WIRE') {
+            category =
+              lower.includes('air traffic') || lower.includes('controller') || lower.includes('skeyes') || lower.includes('dgac') || lower.includes('enav') || lower.includes('national strike')
+                ? 'INFRASTRUCTURE'
+                : 'IATA_AIRLINE_OPS';
+            isStrikeShutdown =
+              lower.includes('halt') ||
+              lower.includes('all flights') ||
+              lower.includes('most flights') ||
+              lower.includes('no flights') ||
+              lower.includes('shutdown') ||
+              lower.includes('near-total') ||
+              lower.includes('suspend') ||
+              lower.includes('national strike') ||
+              lower.includes('controllers');
+
+            if (lower.includes('belgium') || lower.includes('belgian') || lower.includes('brussels') || lower.includes('charleroi') || lower.includes('skeyes')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_BE_BRU';
+              airportsHint = ['BRU', 'CRL'];
+              firHint = 'EBBU Brussels FIR / Eurocontrol';
+              corridorHint = 'Western Europe & North Atlantic Trunk';
+            } else if (lower.includes('france') || lower.includes('french') || lower.includes('paris') || lower.includes('dgac')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_FR_CDG';
+              airportsHint = ['CDG', 'ORY'];
+              firHint = 'LFFF Paris FIR / Eurocontrol';
+              corridorHint = 'Western Europe & Mediterranean Overflight';
+            } else if (lower.includes('germany') || lower.includes('german') || lower.includes('lufthansa') || lower.includes('frankfurt') || lower.includes('verdi')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_DE_FRA';
+              airportsHint = ['FRA', 'MUC', 'BER'];
+              firHint = 'EDGG Langen / EDMM Munich FIR';
+              corridorHint = 'Central Europe Hub Network';
+            } else if (lower.includes('italy') || lower.includes('italian') || lower.includes('rome') || lower.includes('milan') || lower.includes('enav')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_IT_FCO';
+              airportsHint = ['FCO', 'MXP', 'LIN'];
+              firHint = 'LIRR Rome / LIMM Milan FIR';
+              corridorHint = 'Southern Europe & Mediterranean Trunk';
+            } else if (lower.includes('spain') || lower.includes('spanish') || lower.includes('madrid') || lower.includes('barcelona')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_ES_MAD';
+              airportsHint = ['MAD', 'BCN'];
+              firHint = 'LECM Madrid / LECB Barcelona FIR';
+              corridorHint = 'Iberian & Transatlantic Corridors';
+            } else if (lower.includes('heathrow') || lower.includes('gatwick') || lower.includes('uk ') || lower.includes('britain') || lower.includes('glasgow')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_UK_HUBS';
+              const detected = extractIataCodesFromText(cleanTitle);
+              airportsHint = detected.length > 0 ? detected : ['LHR', 'LGW'];
+              firHint = 'EGTT London / EGPX Scottish FIR';
+              corridorHint = 'UK & North Atlantic Trunk';
+            } else if (lower.includes('portugal') || lower.includes('lisbon')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_PT_LIS';
+              airportsHint = ['LIS'];
+              firHint = 'LPPC Lisbon FIR';
+              corridorHint = 'Iberian & Atlantic Corridors';
+            } else if (lower.includes('greece') || lower.includes('athens')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_GR_ATH';
+              airportsHint = ['ATH'];
+              firHint = 'LGGG Athens FIR';
+              corridorHint = 'Eastern Mediterranean Corridors';
+            } else if (lower.includes('netherlands') || lower.includes('dutch') || lower.includes('schiphol') || lower.includes('amsterdam')) {
+              clusterKey = 'NEWS_WIRE:STRIKE_NL_AMS';
+              airportsHint = ['AMS'];
+              firHint = 'EHAA Amsterdam FIR';
+              corridorHint = 'Western Europe Hub Network';
+            } else {
+              const detected = extractIataCodesFromText(cleanTitle);
+              if (detected.length > 0) {
+                airportsHint = detected;
+                clusterKey = `NEWS_WIRE:STRIKE_${detected[0]}`;
+              } else {
+                const strikeWords = lower
+                  .replace(/[^a-z0-9\s]/g, ' ')
+                  .split(/\s+/)
+                  .filter((w) => w.length > 3 && !['strike', 'national', 'airport', 'flights', 'flight', 'canceled', 'cancelled', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'].includes(w))
+                  .slice(0, 3)
+                  .join('_')
+                  .toUpperCase();
+                clusterKey = `NEWS_WIRE:STRIKE_${strikeWords || 'AVIATION'}`;
+              }
+            }
+          } else if (
+            isExplicitNationwide &&
+            (lower.includes('ground stop') || lower.includes('halted') || lower.includes('grounded') || lower.includes('faa') || lower.includes('outage')) &&
+            !lower.includes('belgium') &&
+            !lower.includes('brussels')
+          ) {
+            clusterKey = 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP';
+            category = 'INFRASTRUCTURE';
+          } else if (nw.feedPrefix === 'PSS_IT_WIRE') {
+            category = 'INFRASTRUCTURE';
+            if (lower.includes('southwest')) {
+              clusterKey = 'PSS_IT_WIRE:SOUTHWEST_ALTEA_PSS';
+              airportsHint = ['DAL', 'MDW', 'DEN', 'BWI', 'LAS'];
+            } else if (lower.includes('sabre')) {
+              clusterKey = 'PSS_IT_WIRE:SABRE_PSS_OUTAGE';
+              airportsHint = ['DFW', 'ORD', 'MIA', 'ATL'];
+            } else if (lower.includes('amadeus') || lower.includes('altea') || lower.includes('altéa')) {
+              clusterKey = 'PSS_IT_WIRE:AMADEUS_ALTEA_OUTAGE';
+              airportsHint = ['LHR', 'FRA', 'SIN', 'HND'];
+            } else if (lower.includes('navitaire')) {
+              clusterKey = 'PSS_IT_WIRE:NAVITAIRE_OUTAGE';
+              airportsHint = ['MNL', 'STN', 'FCO'];
+            } else if (lower.includes('sita')) {
+              clusterKey = 'PSS_IT_WIRE:SITA_DCS_OUTAGE';
+              airportsHint = ['LHR', 'FRA', 'DXB', 'ORD'];
+            } else if (lower.includes('delta')) {
+              clusterKey = 'PSS_IT_WIRE:DELTA_IT_OUTAGE';
+              airportsHint = ['ATL', 'MSP', 'DTW', 'JFK'];
+            } else if (lower.includes('united')) {
+              clusterKey = 'PSS_IT_WIRE:UNITED_IT_OUTAGE';
+              airportsHint = ['ORD', 'EWR', 'IAH', 'DEN', 'SFO'];
+            } else if (lower.includes('american')) {
+              clusterKey = 'PSS_IT_WIRE:AMERICAN_IT_OUTAGE';
+              airportsHint = ['DFW', 'CLT', 'MIA', 'ORD', 'PHX'];
+            } else {
+              const pssWords = lower
+                .replace(/[^a-z0-9\s]/g, ' ')
+                .split(/\s+/)
+                .filter((w) => w.length > 3 && !['system', 'outage', 'airline', 'airlines', 'says', 'after'].includes(w))
+                .slice(0, 3)
+                .join('_')
+                .toUpperCase();
+              clusterKey = `PSS_IT_WIRE:${pssWords || 'AIRLINE_IT'}`;
+            }
+          } else if (
+            (lower.includes('air traffic control') || lower.includes('ground stop') || lower.includes('flights grounded')) &&
+            (lower.includes('midwest') || lower.includes('minnesota') || extractIataCodesFromText(cleanTitle).length > 0)
+          ) {
+            const codes = extractIataCodesFromText(cleanTitle);
+            airportsHint = codes.length > 0 ? codes : ['MSP', 'ORD', 'MDW', 'DTW'];
+            category = 'INFRASTRUCTURE';
+            const regionTag = lower.includes('midwest') || lower.includes('minnesota') ? 'MIDWEST_ATC' : airportsHint.slice(0, 2).join('_');
+            clusterKey = `NEWS_WIRE:REGIONAL_ATC_${regionTag}`;
+          } else if (lower.includes('volcan') || lower.includes('ash')) {
+            clusterKey = `NEWS_WIRE:ASH_${cleanTitle.replace(/[^a-z0-9]/gi, '').slice(0, 18).toUpperCase()}`;
+            category = 'VOLCANO_VAAC';
+          } else if (lower.includes('airspace closed') || lower.includes('airspace shut') || lower.includes('missile') || lower.includes('airspace closure')) {
+            const codes = extractIataCodesFromText(cleanTitle).join('_') || cleanTitle.slice(0, 20).replace(/\W+/g, '_').toUpperCase();
+            clusterKey = `NEWS_WIRE:AIRSPACE_${codes}`;
+            category = 'NOTAM';
+          } else {
+            const words = cleanTitle
+              .toLowerCase()
+              .replace(/[^a-z0-9\s]/g, ' ')
+              .split(/\s+/)
+              .filter((w) => w.length > 3 && !['flights', 'flight', 'airline', 'airlines', 'airport', 'airports', 'updates', 'breaking', 'after'].includes(w))
+              .slice(0, 4)
+              .join('_')
+              .toUpperCase();
+            if (!words) continue;
+            clusterKey = `NEWS_WIRE:${nw.queryKey}:${words}`;
+            const detectedHubs = extractIataCodesFromText(cleanTitle);
+            if (detectedHubs.length > 0) airportsHint = detectedHubs;
+          }
+
+          const existing = clusteredWire.get(clusterKey);
+          if (!existing) {
+            clusteredWire.set(clusterKey, {
+              title: cleanTitle,
+              publisher,
+              pubMs,
+              clusterKey,
+              category,
+              feedPrefix: nw.feedPrefix,
+              publishers: new Set([publisher]),
+              airportsHint,
+              isStrikeShutdown,
+              firHint,
+              corridorHint,
+            });
+          } else {
+            existing.publishers.add(publisher);
+            const isExistingTopTier = /^(AP News|Reuters|CNN|NPR|POLITICO\.eu|Anadolu Ajansı|Simple Flying|AeroTime|EU Today|Luxembourg Times|BBC|New York Post)$/i.test(existing.publisher);
+            const isNewTopTier = /^(AP News|Reuters|CNN|NPR|POLITICO\.eu|Anadolu Ajansı|Simple Flying|AeroTime|EU Today|Luxembourg Times|BBC|New York Post)$/i.test(publisher);
+            if (isNewTopTier && !isExistingTopTier) {
+              existing.title = cleanTitle;
+              existing.publisher = publisher;
+            }
+            if (pubMs > existing.pubMs) existing.pubMs = pubMs;
+            if (!existing.airportsHint && airportsHint) existing.airportsHint = airportsHint;
+            if (isStrikeShutdown) existing.isStrikeShutdown = true;
+            if (!existing.firHint && firHint) existing.firHint = firHint;
+            if (!existing.corridorHint && corridorHint) existing.corridorHint = corridorHint;
+          }
+        }
+      } catch (err: unknown) {
+        logErrorOnce(`${nw.feedPrefix}_ERR`, `Aviation wire fetch notice: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    })
+  );
+
+  // Deduplicate identical headlines between PSS_IT_WIRE and NEWS_WIRE (preferring PSS_IT_WIRE for airline IT outages)
+  const pssTitles = new Set(
+    Array.from(clusteredWire.values())
+      .filter((w) => w.feedPrefix === 'PSS_IT_WIRE')
+      .map((w) => w.title.toLowerCase().slice(0, 48))
+  );
+
+  // STRICT CROSS-VERIFICATION GATE BEFORE INJECTION:
+  // A breaking news or PSS IT cluster MUST be confirmed by >= 2 independent publishers OR corroborate active official telemetry!
+  const sortedWire = Array.from(clusteredWire.values())
+    .filter((w) => !(w.feedPrefix === 'NEWS_WIRE' && pssTitles.has(w.title.toLowerCase().slice(0, 48))))
+    .sort((a, b) => b.publishers.size - a.publishers.size || b.pubMs - a.pubMs)
+    .slice(0, 10);
+
+  for (const wire of sortedWire) {
+    const corroboratesFaaNational =
+      wire.clusterKey === 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP' &&
+      Array.from(activeFeedKeys).some((k) => k.startsWith('FAA_NAS:NATIONAL_STOP'));
+
+    const isCrossVerifiedByOutlets = wire.publishers.size >= 2;
+    if (!isCrossVerifiedByOutlets && !corroboratesFaaNational) {
+      // Drop single-source unverified news rumors!
+      continue;
+    }
+
+    activeFeedKeys.add(wire.clusterKey);
+    const outlets = Array.from(wire.publishers).slice(0, 5);
+    const outletsList = outlets.join(', ');
+    const pssNote =
+      wire.feedPrefix === 'PSS_IT_WIRE' && wire.clusterKey.includes('SOUTHWEST')
+        ? ' [Amadeus Altéa / Carrier PSS]'
+        : '';
+
+    candidates.push({
+      sourceFeedKey: wire.clusterKey,
+      headline: `${wire.title}${pssNote}`,
+      summary: `Cross-verified across ${wire.publishers.size} independent source${wire.publishers.size > 1 ? 's' : ''} (${outletsList})${corroboratesFaaNational ? ' + Official FAA ATCSCC Telemetry' : ''}. Operational hub delays, check-in/DCS status, and cancellation volume continuously reconciled against FlightAware.`,
+      source:
+        wire.feedPrefix === 'PSS_IT_WIRE'
+          ? `Airline PSS / IT Monitor (${outletsList})`
+          : `Global Aviation News Wire (${outletsList})`,
+      sourceCategory: wire.category,
+      skipGemini: true,
+      publishedAt: new Date(wire.pubMs).toISOString(),
+      verificationStatus: corroboratesFaaNational ? 'CROSS_VERIFIED' : 'MULTI_WIRE_CONFIRMED',
+      verifiedBy: corroboratesFaaNational ? ['FAA ATCSCC Official XML', ...outlets] : outlets,
+      overrideEval: wire.airportsHint
+        ? wire.feedPrefix === 'PSS_IT_WIRE'
+          ? {
+              impactedAirports: wire.airportsHint,
+              severity: 'HIGH',
+              priorityScore: 76,
+              impactedFIRs: ['Airline PSS / DCS Check-In & Reservation Systems'],
+              primaryCorridors: ['North America & Global Carrier Network'],
+              recommendedAction:
+                'Monitor Sabre/Amadeus Altéa PSS check-in & DCS recovery, prepare manual boarding loadsheets, and protect misconnecting banks.',
+              notamCode: `PSS-IT-${wire.clusterKey.split(':')[1]?.slice(0, 8) || 'OPS'}`,
+            }
+          : wire.clusterKey.startsWith('NEWS_WIRE:STRIKE_')
+            ? {
+                impactedAirports: wire.airportsHint,
+                severity: wire.isStrikeShutdown ? 'CRITICAL' : 'HIGH',
+                priorityScore: wire.isStrikeShutdown ? 91 : 80,
+                avgDelayMinutes: wire.isStrikeShutdown ? 180 : 95,
+                impactedFIRs: [wire.firHint || 'Regional ATC / Airport Operations FIR'],
+                primaryCorridors: [wire.corridorHint || 'Regional & International Commercial Corridors'],
+                recommendedAction: `Rebook/reroute passengers away from ${wire.airportsHint.join(', ')} due to industrial strike action; monitor Eurocontrol/ANSP NOTAMs and carrier travel waivers.`,
+                notamCode: `STRIKE-${wire.airportsHint[0] || 'OPS'}`,
+              }
+            : {
+                impactedAirports: wire.airportsHint,
+                severity: 'HIGH',
+                priorityScore: 78,
+                impactedFIRs: [wire.firHint || 'Regional ARTCC / FAA Airspace Control'],
+                primaryCorridors: [wire.corridorHint || 'North America Regional Trunk Network'],
+                recommendedAction:
+                  `Monitor FAA ATCSCC flow updates and ground-stop releases across impacted hubs (${wire.airportsHint.join(', ')}).`,
+                notamCode: `WIRE-ATC-${wire.airportsHint[0] || 'REG'}`,
+              }
+        : undefined,
+    });
+  }
+
+  return { polledSources, activeFeedKeys, recoverySignals, candidates };
+}
+
+// Tracked background polling, FlightAware Telemetry Cross-Verification, & Auto-Disappear on Normalization
+let isPollingInProgress = false;
+
+async function processLiveFeedScan(): Promise<{
+  newlyAdded: IngestedNewsItem[];
+  updatedCount: number;
+  autoResolvedCount: number;
+  scannedSources: string[];
+}> {
+  const scan = await pollLiveAviationFeeds();
+  const newlyAdded: IngestedNewsItem[] = [];
+  let updatedCount = 0;
+  let autoResolvedCount = 0;
+
+  // Fetch global/US FlightAware snapshot once per scan if any candidate needs it
+  const hasAnyCandidates = scan.candidates.length > 0;
+  const globalFa = hasAnyCandidates ? await fetchFlightAwareStats('GLOBAL') : null;
+
+  // Step 1: Cross-Verify + Enrich with Live FlightAware Numbers + Ingest/Update
+  for (const candidate of scan.candidates) {
+    const baseEval = evaluateWithHeuristics(candidate.headline, candidate.summary, candidate.sourceCategory);
+    const mergedOverride: Partial<NewsEvaluationResult> = {
+      ...baseEval,
+      ...(candidate.overrideEval || {}),
+    };
+
+    const verifiedSet = new Set<string>(candidate.verifiedBy || [candidate.source]);
+    let verificationStatus: IngestedNewsItem['verificationStatus'] =
+      candidate.verificationStatus || 'OFFICIAL_PRIMARY';
+    let telemetrySource: IngestedNewsItem['telemetrySource'] = 'ESTIMATED';
+
+    // Cross-verify USGS/ISIGMET with GDACS/JMA/Smithsonian where applicable
+    if (candidate.sourceFeedKey.startsWith('USGS:') && scan.polledSources.has('GDACS')) {
+      const hasGdacsEq = Array.from(scan.activeFeedKeys).some((k) => k.startsWith('GDACS:EQ:') || k.startsWith('GDACS:TS:'));
+      if (hasGdacsEq) {
+        verifiedSet.add('GDACS (UN/EC)');
+        verificationStatus = 'CROSS_VERIFIED';
+      }
+    }
+
+    // Pull REAL observed FlightAware delay & cancellation numbers for impacted hubs or US/Global
+    const isNationalUs =
+      candidate.sourceFeedKey.startsWith('FAA_NAS:NATIONAL_STOP') ||
+      candidate.sourceFeedKey === 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP';
+
+    const reportedCounts = extractReportedFlightCounts(`${candidate.headline} ${candidate.summary}`);
+    const airports = mergedOverride.impactedAirports || [];
+
+    if (isNationalUs && globalFa && (globalFa.usDelayed !== undefined || globalFa.delayed > 0)) {
+      const observedDelays = globalFa.usDelayed ?? globalFa.delayed;
+      const observedCancels = globalFa.usCancelled ?? globalFa.cancelled;
+      mergedOverride.estimatedDelayedFlights = Math.max(observedDelays, reportedCounts.delayed || 0);
+      mergedOverride.estimatedCancelledFlights = Math.max(observedCancels, reportedCounts.cancelled || 0);
+      telemetrySource = 'FLIGHTAWARE_LIVE';
+      verifiedSet.add(`FlightAware US Live (${observedDelays.toLocaleString()} delayed, ${observedCancels.toLocaleString()} cancelled)`);
+      verificationStatus = 'CROSS_VERIFIED';
+    } else if (airports.length > 0) {
+      let sumDelays = 0;
+      let sumCancels = 0;
+      let faHits = 0;
+      const targetHubs = airports.slice(0, 3);
+      const faResults = await Promise.all(targetHubs.map((ap) => fetchFlightAwareStats(ap)));
+      for (const fa of faResults) {
+        if (fa && (fa.delayed > 0 || fa.cancelled > 0)) {
+          sumDelays += fa.delayed;
+          sumCancels += fa.cancelled;
+          faHits++;
+        }
+      }
+      if (faHits > 0) {
+        mergedOverride.estimatedDelayedFlights = Math.max(sumDelays, reportedCounts.delayed || 0);
+        mergedOverride.estimatedCancelledFlights = Math.max(sumCancels, reportedCounts.cancelled || 0);
+        telemetrySource = 'FLIGHTAWARE_LIVE';
+        verifiedSet.add(`FlightAware Live (${targetHubs.join('/')}: ${sumDelays.toLocaleString()} delayed, ${sumCancels.toLocaleString()} cancelled)`);
+        if (verificationStatus === 'OFFICIAL_PRIMARY' || verificationStatus === 'MULTI_WIRE_CONFIRMED') {
+          verificationStatus = 'CROSS_VERIFIED';
+        }
+      } else if (reportedCounts.delayed !== undefined || reportedCounts.cancelled !== undefined) {
+        mergedOverride.estimatedDelayedFlights = reportedCounts.delayed ?? mergedOverride.estimatedDelayedFlights;
+        mergedOverride.estimatedCancelledFlights = reportedCounts.cancelled ?? mergedOverride.estimatedCancelledFlights;
+        telemetrySource = 'HEADLINE_REPORTED';
+      }
+    } else if (reportedCounts.delayed !== undefined || reportedCounts.cancelled !== undefined) {
+      mergedOverride.estimatedDelayedFlights = reportedCounts.delayed ?? mergedOverride.estimatedDelayedFlights;
+      mergedOverride.estimatedCancelledFlights = reportedCounts.cancelled ?? mergedOverride.estimatedCancelledFlights;
+      telemetrySource = 'HEADLINE_REPORTED';
+    }
+
+    const existingActiveIndex = newsItems.findIndex(
+      (n) => n.sourceFeedKey === candidate.sourceFeedKey && n.status === 'ACTIVE'
+    );
+
+    const evaluated = await evaluateIncomingNews(
+      candidate.headline,
+      candidate.summary,
+      candidate.source,
+      candidate.sourceCategory,
+      {
+        sourceFeedKey: candidate.sourceFeedKey,
+        overrideEval: mergedOverride,
+        skipGemini: candidate.skipGemini,
+        publishedAt: candidate.publishedAt,
+        verificationStatus,
+        verifiedBy: Array.from(verifiedSet),
+        telemetrySource,
+      }
+    );
+
+    if (existingActiveIndex !== -1) {
+      const existing = newsItems[existingActiveIndex];
+      const countsChanged =
+        existing.estimatedDelayedFlights !== evaluated.estimatedDelayedFlights ||
+        existing.estimatedCancelledFlights !== evaluated.estimatedCancelledFlights;
+
+      if (existing.severity !== evaluated.severity && !evaluated.isFilteredOut) {
+        // Severity escalated or de-escalated
+        const updatedItem: IngestedNewsItem = {
+          ...evaluated,
+          id: existing.id,
+          previousSeverity: existing.severity,
+          hasSeverityChanged: true,
+          isDuplicateDropped: false,
+        };
+        newsItems[existingActiveIndex] = updatedItem;
+        updatedCount++;
+        broadcastSSE('ITEM_UPDATED', { item: updatedItem, stats: calculateDaemonStats() });
+      } else if (countsChanged && !evaluated.isFilteredOut) {
+        // Silently refresh live FlightAware delay/cancellation telemetry without re-alerting
+        const refreshed: IngestedNewsItem = {
+          ...existing,
+          estimatedDelayedFlights: evaluated.estimatedDelayedFlights,
+          estimatedCancelledFlights: evaluated.estimatedCancelledFlights,
+          telemetrySource: evaluated.telemetrySource,
+          verifiedBy: evaluated.verifiedBy,
+          verificationStatus: evaluated.verificationStatus,
+        };
+        newsItems[existingActiveIndex] = refreshed;
+        broadcastSSE('ITEM_UPDATED', { item: refreshed, stats: calculateDaemonStats() });
+      }
+      continue;
+    }
+
+    // Do not re-inject a static RSS story that already auto-disappeared unless a genuinely newer publish timestamp exists
+    const previouslyCleared = clearedIncidentHistory.get(candidate.sourceFeedKey);
+    if (previouslyCleared) {
+      const pubTime = candidate.publishedAt ? Date.parse(candidate.publishedAt) : 0;
+      if (Number.isNaN(pubTime) || pubTime <= previouslyCleared.resolvedAtMs) {
+        continue;
+      }
+    }
+
+    const alreadyRecorded = newsItems.some(
+      (n) =>
+        n.sourceFeedKey === candidate.sourceFeedKey &&
+        n.headline === candidate.headline &&
+        n.severity === evaluated.severity
+    );
+    if (alreadyRecorded) continue;
+
+    newsItems.unshift(evaluated);
+    newlyAdded.push(evaluated);
+    broadcastSSE('NEW_ITEM', { item: evaluated, stats: calculateDaemonStats() });
+  }
+
+  // Step 2: AUTOMATICALLY REMOVE notifications when severity returns to NORMAL (no manual marking needed)
+  const nowMs = Date.now();
+  const stateClearedPrefixes = new Set([
+    'FAA_NAS',
+    'ISIGMET_VAAC',
+    'HKO_WARNINGS',
+    'NOAA_NHC_AT',
+    'NOAA_NHC_EP',
+    'NOAA_NHC_CP',
+    'NWS_HUBS',
+    'DELTA_WAIVER',
+    'IATA_ALERTS',
+    'USGS',
+    'GDACS',
+    'JMA_EQVOL',
+  ]);
+
+  for (let i = newsItems.length - 1; i >= 0; i--) {
+    const item = newsItems[i];
+    if (item.status !== 'ACTIVE' || item.isFilteredOut) continue;
+
+    let shouldAutoClear = false;
+    let clearReason = '';
+
+    if (item.sourceFeedKey) {
+      const prefix = item.sourceFeedKey.split(':')[0];
+
+      // 2a. Official feed condition cleared or expired -> returned to NORMAL
+      if (stateClearedPrefixes.has(prefix) && scan.polledSources.has(prefix) && !scan.activeFeedKeys.has(item.sourceFeedKey)) {
+        shouldAutoClear = true;
+        clearReason = `Returned to NORMAL: ${item.source} cleared this condition.`;
+      }
+
+      // 2b. Explicit recovery headline arrived (e.g., "resumes service", "restored", "ground stop lifted")
+      const matchingRecovery = scan.recoverySignals.find((r) => {
+        if (r.feedPrefix !== prefix) return false;
+        if (prefix !== 'NEWS_WIRE' && prefix !== 'PSS_IT_WIRE') return true;
+        const recLower = r.headline.toLowerCase();
+        const itemLower = item.headline.toLowerCase();
+        if (recLower.includes('ground stop') && itemLower.includes('ground stop')) return true;
+        if (recLower.includes('southwest') && itemLower.includes('southwest')) return true;
+        if (recLower.includes('sabre') && itemLower.includes('sabre')) return true;
+        if (recLower.includes('amadeus') && itemLower.includes('amadeus')) return true;
+        return item.impactedAirports.some((ap) => recLower.includes(ap.toLowerCase()));
+      });
+      if (matchingRecovery) {
+        shouldAutoClear = true;
+        clearReason = `Returned to NORMAL per ${matchingRecovery.source}: "${matchingRecovery.headline}".`;
+      }
+
+      // 2c. Wire/PSS incidents automatically clear if FAA National Stop normalized or after 12h with no active feed presence
+      if (
+        !shouldAutoClear &&
+        (prefix === 'NEWS_WIRE' || prefix === 'PSS_IT_WIRE') &&
+        scan.polledSources.has(prefix) &&
+        !scan.activeFeedKeys.has(item.sourceFeedKey)
+      ) {
+        const ingestedMs = Date.parse(item.ingestedAt);
+        const ageHrs = Number.isNaN(ingestedMs) ? 0 : (nowMs - ingestedMs) / (60 * 60 * 1000);
+        if (
+          item.sourceFeedKey === 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP' &&
+          scan.polledSources.has('FAA_NAS') &&
+          !Array.from(scan.activeFeedKeys).some((k) => k.startsWith('FAA_NAS:NATIONAL_STOP'))
+        ) {
+          shouldAutoClear = true;
+          clearReason = 'Returned to NORMAL: FAA National Stop cleared from official NAS telemetry.';
+        } else if (ageHrs >= 12) {
+          shouldAutoClear = true;
+          clearReason = 'Returned to NORMAL: Disruption aged out (>12h) with no ongoing wire alerts.';
+        }
+      }
+    }
+
+    if (shouldAutoClear) {
+      // Remove automatically from active newsItems so notification disappears without manual action!
+      newsItems.splice(i, 1);
+      autoClearedNormalCount++;
+      autoResolvedCount++;
+
+      if (item.sourceFeedKey) {
+        clearedIncidentHistory.set(item.sourceFeedKey, {
+          resolvedAtMs: nowMs,
+          publishedAt: item.publishedAt,
+        });
+      }
+      if (item.incidentFingerprint) {
+        const tracked = trackedIncidents.get(item.incidentFingerprint);
+        if (tracked) tracked.lastSeverity = 'LOW';
+      }
+
+      broadcastSSE('ITEM_AUTO_REMOVED', {
+        id: item.id,
+        headline: item.headline,
+        sourceFeedKey: item.sourceFeedKey,
+        reason: clearReason,
+        stats: calculateDaemonStats(),
+      });
     }
   }
 
-  const sample = SAMPLE_FEED_POOL[feedPoolIndex % SAMPLE_FEED_POOL.length];
-  feedPoolIndex++;
+  if (newsItems.length > 60) {
+    newsItems.length = 60;
+  }
 
+  return {
+    newlyAdded,
+    updatedCount,
+    autoResolvedCount,
+    scannedSources: Array.from(scan.polledSources),
+  };
+}
+
+setInterval(async () => {
+  if (!daemonConfig.systemArmed) return;
+  if (isPollingInProgress) return;
+
+  isPollingInProgress = true;
   try {
-    const newItem = await evaluateIncomingNews(
-      sample.headline,
-      sample.summary,
-      sample.source,
-      sample.category
-    );
-
-    newsItems.unshift(newItem);
-    if (newsItems.length > 60) {
-      newsItems.pop();
-    }
-
-    broadcastSSE('NEW_ITEM', {
-      item: newItem,
-      stats: calculateDaemonStats(),
-    });
-  } catch (err) {
-    console.error('Daemon feed poll error:', err);
+    await processLiveFeedScan();
+  } catch (err: unknown) {
+    logErrorOnce('DAEMON_POLL_LOOP_ERR', `Daemon live feed loop notice: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    isPollingInProgress = false;
   }
 }, daemonConfig.pollingIntervalSeconds * 1000);
 
@@ -1810,13 +3421,16 @@ app.get('/api/stream', (req: Request, res: Response) => {
   sseClients.add(res);
 
   try {
-    res.write(
-      `event: INIT\ndata: ${JSON.stringify({
-        newsItems,
-        config: daemonConfig,
-        stats: calculateDaemonStats(),
-      })}\n\n`
-    );
+    const rawJson = JSON.stringify({
+      newsItems,
+      config: daemonConfig,
+      stats: calculateDaemonStats(),
+    });
+    const sseDataBlock = rawJson
+      .split('\n')
+      .map((line) => `data: ${line}`)
+      .join('\n');
+    res.write(`event: INIT\n${sseDataBlock}\n\n`);
   } catch {
     sseClients.delete(res);
   }
@@ -1861,6 +3475,7 @@ app.get('/api/system', (_req: Request, res: Response) => {
 
 app.post('/api/system/config', (req: Request, res: Response) => {
   daemonConfig = { ...daemonConfig, ...req.body };
+  persistDaemonConfig(daemonConfig);
   broadcastSSE('CONFIG_UPDATED', { config: daemonConfig, stats: calculateDaemonStats() });
   res.json({ success: true, config: daemonConfig, stats: calculateDaemonStats() });
 });
@@ -1909,6 +3524,7 @@ app.post('/api/system/test-teams-welcome', async (req: Request, res: Response) =
 
     if (success) {
       daemonConfig.msTeamsWebhookUrl = targetUrl.trim();
+      persistDaemonConfig(daemonConfig);
       broadcastSSE('CONFIG_UPDATED', { config: daemonConfig, stats: calculateDaemonStats() });
     }
 
@@ -1968,43 +3584,31 @@ app.post('/api/system/ingest', async (req: Request, res: Response) => {
 });
 
 app.post('/api/system/trigger-poll', async (_req: Request, res: Response) => {
-  const sample = SAMPLE_FEED_POOL[feedPoolIndex % SAMPLE_FEED_POOL.length];
-  feedPoolIndex++;
-
-  const newItem = await evaluateIncomingNews(
-    sample.headline,
-    sample.summary,
-    sample.source,
-    sample.category
-  );
-
-  newsItems.unshift(newItem);
-  broadcastSSE('NEW_ITEM', { item: newItem, stats: calculateDaemonStats() });
-
-  res.json({ success: true, item: newItem, stats: calculateDaemonStats() });
+  try {
+    const result = await processLiveFeedScan();
+    res.json({
+      success: true,
+      newItemsCount: result.newlyAdded.length,
+      autoResolvedCount: result.autoResolvedCount,
+      item: result.newlyAdded[0] || newsItems[0] || null,
+      stats: calculateDaemonStats(),
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: msg });
+  }
 });
 
 app.post('/api/system/fetch-live-feeds', async (_req: Request, res: Response) => {
   try {
-    const liveItems = await pollLiveAviationFeeds();
-    let newlyAdded = 0;
-    for (const item of liveItems) {
-      if (!newsItems.some((n) => n.id === item.id)) {
-        newsItems.unshift(item);
-        newlyAdded++;
-        broadcastSSE('NEW_ITEM', {
-          item,
-          stats: calculateDaemonStats(),
-        });
-      }
-    }
-    if (newsItems.length > 60) {
-      newsItems.length = 60;
-    }
+    const result = await processLiveFeedScan();
     res.json({
       success: true,
-      newItemsCount: newlyAdded,
-      items: liveItems,
+      newItemsCount: result.newlyAdded.length,
+      updatedCount: result.updatedCount,
+      autoResolvedCount: result.autoResolvedCount,
+      scannedSources: result.scannedSources,
+      items: result.newlyAdded,
       stats: calculateDaemonStats(),
     });
   } catch (err: unknown) {
@@ -2111,9 +3715,45 @@ app.post('/api/system/dispatch-email', async (req: Request, res: Response) => {
   res.json({ success: true, item, receipt, stats: calculateDaemonStats() });
 });
 
-app.post('/api/system/reset', (_req: Request, res: Response) => {
-  newsItems = [...INITIAL_NEWS_ITEMS];
+app.post('/api/system/resolve-item', (req: Request, res: Response) => {
+  const { itemId, resolutionNote } = req.body;
+  const itemIndex = newsItems.findIndex((i) => i.id === itemId);
+
+  if (itemIndex === -1) {
+    res.status(404).json({ error: 'Item not found' });
+    return;
+  }
+
+  const item = newsItems[itemIndex];
+  item.status = 'RESOLVED';
+  item.resolvedAt = new Date().toISOString();
+  item.resolutionNote = resolutionNote || 'Runway surface inspection complete and emergency hold lifted. Normal flight operations restored.';
+  item.hasSeverityChanged = false;
+
+  // Tracked incident marked as resolved so future duplicate alerts go silent
+  if (item.incidentFingerprint) {
+    const tracked = trackedIncidents.get(item.incidentFingerprint);
+    if (tracked) {
+      tracked.lastSeverity = 'LOW';
+    }
+  }
+
+  newsItems[itemIndex] = { ...item };
+  broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
+
+  res.json({ success: true, item, stats: calculateDaemonStats() });
+});
+
+app.post('/api/system/reset', async (_req: Request, res: Response) => {
+  newsItems = [];
+  autoClearedNormalCount = 0;
+  clearedIncidentHistory.clear();
+  trackedIncidents.clear();
+  reportedErrorMessages.clear();
+  flightAwareCache.clear();
   broadcastSSE('RESET', { newsItems, stats: calculateDaemonStats() });
+  // Immediately re-ingest validated live feeds after reset
+  processLiveFeedScan().catch((err) => console.warn('[SkyAlert] Post-reset live scan notice:', err));
   res.json({ success: true, count: newsItems.length });
 });
 
@@ -2136,7 +3776,19 @@ async function startServer() {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`SkyAlert MS Teams news-filtering system running on 0.0.0.0:${port} [${process.env.NODE_ENV || 'development'}]`);
+    console.log(`SkyAlert live flight disruption system running on 0.0.0.0:${port} [${process.env.NODE_ENV || 'development'}]`);
+    // Auto-feed validated live data immediately on startup without manual approval
+    if (daemonConfig.systemArmed) {
+      processLiveFeedScan()
+        .then((res) => {
+          console.log(
+            `[SkyAlert] Initial live feed scan complete (${res.scannedSources.length} verified feeds): ${res.newlyAdded.length} active alert(s) ingested.`
+          );
+        })
+        .catch((err) => {
+          console.warn('[SkyAlert] Initial live feed scan notice:', err);
+        });
+    }
   });
 }
 

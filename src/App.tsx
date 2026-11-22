@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { IngestedNewsItem, SystemDaemonConfig, SystemDaemonStats } from './types/alert';
 import { SystemHeader } from './components/SystemHeader';
 import { PipelineVisualizer } from './components/PipelineVisualizer';
+import { DisruptionHeatMap } from './components/DisruptionHeatMap';
 import { NewsStreamView } from './components/NewsStreamView';
 import { TeamsChannelConfigModal } from './components/TeamsChannelConfigModal';
 import { TeamsCardPreviewModal } from './components/TeamsCardPreviewModal';
@@ -35,7 +36,7 @@ export default function App() {
     pollingIntervalSeconds: 20,
     minSeverity: 'MEDIUM',
     minFlightImpact: 40,
-    soundAlertEnabled: true,
+    soundAlertEnabled: typeof window !== 'undefined' ? localStorage.getItem('skyalert_sound_enabled') === 'true' : false,
     dedupEnabled: true,
   });
 
@@ -83,7 +84,9 @@ export default function App() {
 
         eventSource.addEventListener('INIT', (event) => {
           try {
+            if (!event.data || typeof event.data !== 'string') return;
             const data = JSON.parse(event.data);
+            if (!data) return;
             if (data.newsItems) setNewsItems(data.newsItems);
             if (data.config) setConfig(data.config);
             if (data.stats) setStats(data.stats);
@@ -91,22 +94,24 @@ export default function App() {
               setSelectedItem(data.newsItems[0]);
             }
           } catch (e) {
-            console.error('Error parsing SSE INIT:', e);
+            console.warn('Recovered from SSE INIT parsing error:', e);
           }
         });
 
         eventSource.addEventListener('NEW_ITEM', (event) => {
           try {
+            if (!event.data || typeof event.data !== 'string') return;
             const data = JSON.parse(event.data);
+            if (!data || !data.item) return;
             const newItem: IngestedNewsItem = data.item;
 
             setNewsItems((prev) => [newItem, ...prev.filter((i) => i.id !== newItem.id)]);
             if (data.stats) setStats(data.stats);
 
-            // Play audio alert
-            if (config.soundAlertEnabled) {
-              if (newItem.isFilteredOut) {
-                soundEngine.playNoiseFilteredSound();
+            // Play audio alert only if unmuted AND active major disruption
+            if (config.soundAlertEnabled && !soundEngine.isMuted()) {
+              if (newItem.isFilteredOut || newItem.isDuplicateDropped || newItem.status === 'RESOLVED') {
+                // Completely silent - no clicks, beeps, or alert noises
               } else if (newItem.severity === 'CRITICAL') {
                 soundEngine.playCriticalAlert();
               } else if (newItem.severity === 'HIGH') {
@@ -132,38 +137,73 @@ export default function App() {
               setActiveToast(null);
             }, 5000);
           } catch (e) {
-            console.error('Error parsing SSE NEW_ITEM:', e);
+            console.warn('Recovered from SSE NEW_ITEM parsing error:', e);
           }
         });
 
         eventSource.addEventListener('ITEM_UPDATED', (event) => {
           try {
+            if (!event.data || typeof event.data !== 'string') return;
             const data = JSON.parse(event.data);
+            if (!data || !data.item) return;
             const updated: IngestedNewsItem = data.item;
             setNewsItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
             if (data.stats) setStats(data.stats);
+            if (updated.autoResolved) {
+              setActiveToast({
+                title: 'Auto-Resolved · Feed Normalized',
+                headline: `${updated.headline} (${updated.previousSeverity || 'ACTIVE'} → NORMAL)`,
+                severity: 'LOW',
+                isNoise: true,
+              });
+              setTimeout(() => setActiveToast(null), 4500);
+            }
           } catch (e) {
-            console.error('Error parsing SSE ITEM_UPDATED:', e);
+            console.warn('Recovered from SSE ITEM_UPDATED parsing error:', e);
+          }
+        });
+
+        eventSource.addEventListener('ITEM_AUTO_REMOVED', (event) => {
+          try {
+            if (!event.data || typeof event.data !== 'string') return;
+            const data = JSON.parse(event.data);
+            if (!data || !data.id) return;
+            setNewsItems((prev) => prev.filter((i) => i.id !== data.id));
+            setSelectedItem((curr) => (curr?.id === data.id ? null : curr));
+            if (data.stats) setStats(data.stats);
+            setActiveToast({
+              title: 'Normalized · Notification Cleared',
+              headline: `${data.headline} — ${data.reason || 'Severity returned to NORMAL.'}`,
+              severity: 'LOW',
+              isNoise: true,
+            });
+            setTimeout(() => setActiveToast(null), 4000);
+          } catch (e) {
+            console.warn('Recovered from SSE ITEM_AUTO_REMOVED parsing error:', e);
           }
         });
 
         eventSource.addEventListener('CONFIG_UPDATED', (event) => {
           try {
+            if (!event.data || typeof event.data !== 'string') return;
             const data = JSON.parse(event.data);
+            if (!data) return;
             if (data.config) setConfig(data.config);
             if (data.stats) setStats(data.stats);
           } catch (e) {
-            console.error('Error parsing CONFIG_UPDATED:', e);
+            console.warn('Recovered from SSE CONFIG_UPDATED parsing error:', e);
           }
         });
 
         eventSource.addEventListener('RESET', (event) => {
           try {
+            if (!event.data || typeof event.data !== 'string') return;
             const data = JSON.parse(event.data);
+            if (!data) return;
             if (data.newsItems) setNewsItems(data.newsItems);
             if (data.stats) setStats(data.stats);
           } catch (e) {
-            console.error('Error parsing RESET:', e);
+            console.warn('Recovered from SSE RESET parsing error:', e);
           }
         });
 
@@ -213,6 +253,49 @@ export default function App() {
       const data = await res.json();
       setConfig(data.config);
       setStats(data.stats);
+    }
+  };
+
+  const handleToggleSound = async () => {
+    const nextSound = !config.soundAlertEnabled;
+    soundEngine.setMuted(!nextSound);
+    localStorage.setItem('skyalert_sound_enabled', String(nextSound));
+    await handleSaveConfig({ ...config, soundAlertEnabled: nextSound });
+    setActiveToast({
+      title: nextSound ? 'Notification Sound Enabled' : 'Notification Sound Muted',
+      headline: nextSound ? 'Audible alerts enabled for critical/high disruptions.' : 'All alert noises have been turned off.',
+      severity: 'MEDIUM',
+      isNoise: true,
+    });
+    setTimeout(() => setActiveToast(null), 3000);
+  };
+
+  const handleResolveItem = async (itemId: string, note?: string) => {
+    try {
+      const res = await fetch('/api/system/resolve-item', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemId, resolutionNote: note }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.item) {
+          setNewsItems((prev) => prev.map((i) => (i.id === itemId ? data.item : i)));
+          if (selectedItem?.id === itemId) {
+            setSelectedItem(data.item);
+          }
+          if (data.stats) setStats(data.stats);
+        }
+        setActiveToast({
+          title: '✓ Disruption Marked as Resolved',
+          headline: 'Notification is now silent and marked resolved.',
+          severity: 'MEDIUM',
+          isNoise: false,
+        });
+        setTimeout(() => setActiveToast(null), 4000);
+      }
+    } catch (err) {
+      console.error('Error resolving item:', err);
     }
   };
 
@@ -446,6 +529,7 @@ export default function App() {
         isPolling={isPolling}
         isFetchingLive={isFetchingLive}
         onToggleArmed={handleToggleArmed}
+        onToggleSound={handleToggleSound}
         onTriggerPoll={handleTriggerPoll}
         onFetchLiveFeeds={handleFetchLiveFeeds}
         onOpenConfigModal={() => setIsConfigModalOpen(true)}
@@ -507,6 +591,13 @@ export default function App() {
         {/* 3-Stage Pipeline Diagram with Deduplication Tracking */}
         <PipelineVisualizer stats={stats} config={config} />
 
+        {/* Interactive Global Flight Disruption Heat Map */}
+        <DisruptionHeatMap
+          newsItems={newsItems}
+          selectedItem={selectedItem}
+          onSelectItem={(item) => setSelectedItem(item)}
+        />
+
         {/* Real-time Ingestion & Multi-Channel Outbox Stream */}
         <NewsStreamView
           newsItems={newsItems}
@@ -517,11 +608,16 @@ export default function App() {
           onDispatchToTeams={handleDispatchToTeams}
           onDispatchToWhatsApp={handleDispatchToWhatsApp}
           onDispatchToEmail={handleDispatchToEmail}
+          onResolveItem={handleResolveItem}
           isDispatching={isDispatching}
           isDispatchingWhatsApp={isDispatchingWhatsApp}
           isDispatchingEmail={isDispatchingEmail}
         />
       </main>
+
+      <footer className="border-t border-white/[0.06] py-5 px-4 text-center text-xs text-slate-500">
+        Mushtaq Saleem - BCD All Rights Reserved
+      </footer>
 
       {/* Modals */}
       <TeamsChannelConfigModal

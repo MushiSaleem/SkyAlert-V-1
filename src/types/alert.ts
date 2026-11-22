@@ -63,6 +63,16 @@ export interface IngestedNewsItem {
   primaryCorridors: string[];
   recommendedAction?: string;
   notamCode?: string;
+  // Resolution state & silent notification tracking
+  status?: 'ACTIVE' | 'RESOLVED';
+  resolvedAt?: string;
+  resolutionNote?: string;
+  sourceFeedKey?: string;
+  autoResolved?: boolean;
+  // Cross-verification & live telemetry provenance
+  verificationStatus?: 'CROSS_VERIFIED' | 'OFFICIAL_PRIMARY' | 'MULTI_WIRE_CONFIRMED';
+  verifiedBy?: string[];
+  telemetrySource?: 'FLIGHTAWARE_LIVE' | 'HEADLINE_REPORTED' | 'ESTIMATED';
   // 3 Company Data-Protected Lines:
   teamsDispatch: TeamsDispatchReceipt;
   whatsAppDispatch?: WhatsAppDispatchReceipt;
@@ -123,4 +133,5 @@ export interface SystemDaemonStats {
   lastWhatsAppDispatchStatus?: string;
   lastEmailDispatchTimestamp?: string;
   lastEmailDispatchStatus?: string;
+  autoClearedNormalCount?: number;
 }

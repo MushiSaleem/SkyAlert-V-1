@@ -8,6 +8,8 @@ import {
   Power,
   ShieldCheck,
   Globe,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 
 interface SystemHeaderProps {
@@ -16,6 +18,7 @@ interface SystemHeaderProps {
   isPolling: boolean;
   isFetchingLive?: boolean;
   onToggleArmed: () => void;
+  onToggleSound: () => void;
   onTriggerPoll: () => void;
   onFetchLiveFeeds: () => void;
   onOpenConfigModal: () => void;
@@ -29,6 +32,7 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
   isPolling,
   isFetchingLive = false,
   onToggleArmed,
+  onToggleSound,
   onTriggerPoll,
   onFetchLiveFeeds,
   onOpenConfigModal,
@@ -81,12 +85,35 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
             <span className="hidden sm:inline">{config.systemArmed ? 'Armed' : 'Paused'}</span>
           </button>
 
+          {/* Sound Mute / Unmute Button */}
+          <button
+            onClick={onToggleSound}
+            className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 border transition-all ${
+              config.soundAlertEnabled
+                ? 'bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.08]'
+                : 'bg-amber-500/15 border-amber-500/35 text-amber-300 hover:bg-amber-500/25'
+            }`}
+            title={config.soundAlertEnabled ? 'Notification sound is ON. Click to mute.' : 'Notification sound is MUTED. Click to turn on.'}
+          >
+            {config.soundAlertEnabled ? (
+              <>
+                <Volume2 className="w-3.5 h-3.5 text-slate-300" />
+                <span className="hidden sm:inline">Sound On</span>
+              </>
+            ) : (
+              <>
+                <VolumeX className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden sm:inline">Sound Off</span>
+              </>
+            )}
+          </button>
+
           {/* Fetch Live Feeds Button */}
           <button
             onClick={onFetchLiveFeeds}
             disabled={isFetchingLive}
             className="px-3 py-1.5 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            title="Fetch real-time USGS Japan earthquakes, FAA airport closures, and IATA airline feeds"
+            title="Fetch real-time GDACS global disasters, NOAA hurricanes, USGS Japan earthquakes, FAA closures, and airline travel waivers"
           >
             <Globe className={`w-3.5 h-3.5 ${isFetchingLive ? 'animate-spin text-cyan-400' : 'text-cyan-400'}`} />
             <span className="hidden sm:inline">{isFetchingLive ? 'Checking Feeds...' : 'Fetch Live Feeds'}</span>

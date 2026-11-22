@@ -35,6 +35,7 @@ interface NewsStreamViewProps {
   onDispatchToTeams: (itemId: string) => void;
   onDispatchToWhatsApp?: (itemId: string) => void;
   onDispatchToEmail?: (itemId: string) => void;
+  onResolveItem?: (itemId: string, note?: string) => void;
   isDispatching: string | null;
   isDispatchingWhatsApp?: string | null;
   isDispatchingEmail?: string | null;
@@ -49,12 +50,13 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
   onDispatchToTeams,
   onDispatchToWhatsApp,
   onDispatchToEmail,
+  onResolveItem,
   isDispatching,
   isDispatchingWhatsApp,
   isDispatchingEmail,
 }) => {
-  const [activeTab, setActiveTab] = useState<'BROADCAST_OUTBOX' | 'TRACKED_DEDUP' | 'NOISE_QUARANTINE' | 'ALL_FEEDS'>('BROADCAST_OUTBOX');
-  const [sourceCategoryFilter, setSourceCategoryFilter] = useState<'ALL' | 'JAPAN_SEISMIC' | 'IATA_OPS' | 'AIRLINE_FLEET' | 'VOLCANO'>('ALL');
+  const [activeTab, setActiveTab] = useState<'BROADCAST_OUTBOX' | 'RESOLVED' | 'TRACKED_DEDUP' | 'NOISE_QUARANTINE' | 'ALL_FEEDS'>('BROADCAST_OUTBOX');
+  const [sourceCategoryFilter, setSourceCategoryFilter] = useState<'ALL' | 'JAPAN_SEISMIC' | 'GDACS_DISASTER' | 'NOAA_WEATHER' | 'IATA_OPS' | 'AIRLINE_FLEET' | 'VOLCANO' | 'PSS_IT'>('ALL');
   const [filterQuery, setFilterQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -80,7 +82,9 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
 
   const filteredItems = newsItems.filter((item) => {
     if (activeTab === 'BROADCAST_OUTBOX') {
-      if (item.isFilteredOut || item.isDuplicateDropped) return false;
+      if (item.isFilteredOut || item.isDuplicateDropped || item.status === 'RESOLVED') return false;
+    } else if (activeTab === 'RESOLVED') {
+      if (item.status !== 'RESOLVED') return false;
     } else if (activeTab === 'TRACKED_DEDUP') {
       if (!item.isDuplicateDropped) return false;
     } else if (activeTab === 'NOISE_QUARANTINE') {
@@ -90,14 +94,24 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
     if (sourceCategoryFilter === 'JAPAN_SEISMIC') {
       const isJapan = item.headline.toLowerCase().includes('japan') || item.sourceCategory === 'EARTHQUAKE_SEISMIC' || item.impactedAirports.some(a => ['HND', 'NRT', 'SDJ', 'KIX'].includes(a));
       if (!isJapan) return false;
+    } else if (sourceCategoryFilter === 'GDACS_DISASTER') {
+      const isGdacs = item.source.toLowerCase().includes('gdacs') || item.headline.toLowerCase().includes('gdacs') || item.sourceCategory === 'EARTHQUAKE_SEISMIC' || item.sourceCategory === 'VOLCANO_VAAC';
+      if (!isGdacs) return false;
+    } else if (sourceCategoryFilter === 'NOAA_WEATHER') {
+      const isWeather = item.sourceCategory === 'METEOROLOGY' || item.source.toLowerCase().includes('noaa') || item.source.toLowerCase().includes('hurricane') || item.source.toLowerCase().includes('observatory');
+      if (!isWeather) return false;
     } else if (sourceCategoryFilter === 'IATA_OPS') {
       const isIata = item.sourceCategory === 'IATA_AIRLINE_OPS' || item.source.toLowerCase().includes('iata');
       if (!isIata) return false;
     } else if (sourceCategoryFilter === 'AIRLINE_FLEET') {
-      const isFleet = item.headline.toLowerCase().includes('fleet') || item.headline.toLowerCase().includes('airline') || item.source.toLowerCase().includes('simpleflying');
+      const isFleet = item.headline.toLowerCase().includes('fleet') || item.headline.toLowerCase().includes('airline') || item.source.toLowerCase().includes('delta') || item.source.toLowerCase().includes('simpleflying');
       if (!isFleet) return false;
     } else if (sourceCategoryFilter === 'VOLCANO') {
       if (item.sourceCategory !== 'VOLCANO_VAAC') return false;
+    } else if (sourceCategoryFilter === 'PSS_IT') {
+      const h = (item.headline + ' ' + item.source + ' ' + (item.sourceFeedKey || '')).toLowerCase();
+      const isPss = h.includes('sabre') || h.includes('amadeus') || h.includes('altea') || h.includes('altéa') || h.includes('navitaire') || h.includes('sita') || h.includes('pss_it') || h.includes('system outage') || h.includes('it outage') || h.includes('it woes');
+      if (!isPss) return false;
     }
 
     if (filterQuery.trim()) {
@@ -111,7 +125,8 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
     return true;
   });
 
-  const outboxCount = newsItems.filter((i) => !i.isFilteredOut && !i.isDuplicateDropped).length;
+  const outboxCount = newsItems.filter((i) => !i.isFilteredOut && !i.isDuplicateDropped && i.status !== 'RESOLVED').length;
+  const resolvedCount = newsItems.filter((i) => i.status === 'RESOLVED').length;
   const dedupCount = newsItems.filter((i) => i.isDuplicateDropped).length;
   const noiseCount = newsItems.filter((i) => i.isFilteredOut).length;
 
@@ -136,8 +151,21 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
             }`}
           >
             <Send className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Active Outbox (Med & High Only)</span>
+            <span>Active Outbox</span>
             <span className="font-mono text-[11px] text-slate-300">· {outboxCount}</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('RESOLVED')}
+            className={`px-3.5 py-2 rounded-xl border font-medium flex items-center gap-2 transition-all ${
+              activeTab === 'RESOLVED'
+                ? 'bg-white/[0.08] border-white/[0.2] text-white shadow-sm'
+                : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Resolved (Silent)</span>
+            <span className="font-mono text-[11px] text-slate-300">· {resolvedCount}</span>
           </button>
 
           <button
@@ -214,6 +242,26 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
           <span>🇯🇵 Japan Earthquakes & Hubs</span>
         </button>
         <button
+          onClick={() => setSourceCategoryFilter('GDACS_DISASTER')}
+          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
+            sourceCategoryFilter === 'GDACS_DISASTER'
+              ? 'bg-rose-500/20 border-rose-500/40 text-rose-300 font-medium shadow-sm'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-rose-200'
+          }`}
+        >
+          <span>🌍 GDACS Disasters (UN/EU)</span>
+        </button>
+        <button
+          onClick={() => setSourceCategoryFilter('NOAA_WEATHER')}
+          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
+            sourceCategoryFilter === 'NOAA_WEATHER'
+              ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300 font-medium shadow-sm'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-cyan-200'
+          }`}
+        >
+          <span>🌀 NOAA Hurricanes & Storms</span>
+        </button>
+        <button
           onClick={() => setSourceCategoryFilter('IATA_OPS')}
           className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
             sourceCategoryFilter === 'IATA_OPS'
@@ -242,6 +290,16 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
           }`}
         >
           <span>🌋 Volcanic Ash / VAAC</span>
+        </button>
+        <button
+          onClick={() => setSourceCategoryFilter('PSS_IT')}
+          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
+            sourceCategoryFilter === 'PSS_IT'
+              ? 'bg-violet-500/20 border-violet-500/40 text-violet-300 font-medium shadow-sm'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-violet-200'
+          }`}
+        >
+          <span>🖥️ Sabre / Amadeus Altéa / IT</span>
         </button>
       </div>
 
@@ -297,9 +355,16 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                     <span className="font-mono text-slate-400">Score {item.priorityScore}/100</span>
                   </div>
 
-                  {/* Fingerprint / Dedup Status Marker */}
+                  {/* Fingerprint / Dedup / Resolved Status Marker */}
                   <div className="text-[11px] font-mono text-slate-400">
-                    {item.isDuplicateDropped ? (
+                    {item.status === 'RESOLVED' ? (
+                      <span className="text-emerald-400 flex items-center gap-1 font-medium">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {item.autoResolved
+                          ? `Auto-Resolved (${item.previousSeverity || 'ACTIVE'} → NORMAL)`
+                          : 'Resolved · Silent'}
+                      </span>
+                    ) : item.isDuplicateDropped ? (
                       <span className="text-sky-400 flex items-center gap-1 font-medium">
                         <ShieldCheck className="w-3.5 h-3.5" /> Tracked · Severity Unchanged (Suppressed)
                       </span>
@@ -323,16 +388,70 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                   {item.summary}
                 </p>
 
+                {/* Resolved banner if incident is cleared */}
+                {item.status === 'RESOLVED' && (
+                  <div className="mt-2.5 p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/20 text-xs flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-semibold text-emerald-300">
+                        {item.autoResolved ? 'Auto-Resolved · Feed Normalized: ' : 'Resolved & Silent: '}
+                      </span>
+                      <span className="text-slate-300">{item.resolutionNote || 'Operational issue resolved. Normal flight scheduling and runway flow resumed.'}</span>
+                      {item.resolvedAt && (
+                        <span className="text-slate-400 font-mono text-[11px] block mt-0.5">
+                          Resolved at {new Date(item.resolvedAt).toUTCString()}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Cross-Verification Provenance */}
+                {item.verifiedBy && item.verifiedBy.length > 0 && (
+                  <div className="mt-2 text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-2">
+                    <span
+                      className={`font-semibold ${
+                        item.verificationStatus === 'CROSS_VERIFIED'
+                          ? 'text-emerald-400'
+                          : item.verificationStatus === 'MULTI_WIRE_CONFIRMED'
+                          ? 'text-sky-400'
+                          : 'text-cyan-300'
+                      }`}
+                    >
+                      {item.verificationStatus === 'CROSS_VERIFIED'
+                        ? '✓ Cross-Verified'
+                        : item.verificationStatus === 'MULTI_WIRE_CONFIRMED'
+                        ? '✓ Multi-Wire Confirmed'
+                        : '✓ Official Primary'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-slate-400 truncate max-w-full" title={item.verifiedBy.join(' + ')}>
+                      Sources: {item.verifiedBy.join(' + ')}
+                    </span>
+                  </div>
+                )}
+
                 {/* Flight Impact Numbers */}
                 <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-400 mt-3 pt-3 border-t border-white/[0.05]">
                   <div>
                     <span className="text-slate-500">Delayed:</span>{' '}
-                    <span className="text-white font-medium">~{item.estimatedDelayedFlights.toLocaleString()}</span>
+                    <span className="text-white font-medium">
+                      {item.telemetrySource === 'FLIGHTAWARE_LIVE'
+                        ? item.estimatedDelayedFlights.toLocaleString()
+                        : `~${item.estimatedDelayedFlights.toLocaleString()}`}
+                    </span>
+                    {item.telemetrySource === 'FLIGHTAWARE_LIVE' && (
+                      <span className="ml-1 text-[10px] text-emerald-400">(FlightAware Live)</span>
+                    )}
                   </div>
                   <span aria-hidden="true">·</span>
                   <div>
                     <span className="text-slate-500">Cancellations:</span>{' '}
-                    <span className="text-white font-medium">~{item.estimatedCancelledFlights.toLocaleString()}</span>
+                    <span className="text-white font-medium">
+                      {item.telemetrySource === 'FLIGHTAWARE_LIVE'
+                        ? item.estimatedCancelledFlights.toLocaleString()
+                        : `~${item.estimatedCancelledFlights.toLocaleString()}`}
+                    </span>
                   </div>
                   <span aria-hidden="true">·</span>
                   <div>
@@ -431,6 +550,17 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                       <Eye className="w-3 h-3 text-slate-400" />
                       <span>Preview Card</span>
                     </button>
+
+                    {onResolveItem && item.status !== 'RESOLVED' && !item.isFilteredOut && (
+                      <button
+                        onClick={() => onResolveItem(item.id)}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] flex items-center gap-1 transition-all"
+                        title="Mark this disruption as resolved (silences notifications)"
+                      >
+                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                        <span>Mark Resolved</span>
+                      </button>
+                    )}
 
                     {onDispatchToWhatsApp && (
                       <button
