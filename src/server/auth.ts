@@ -1,0 +1,513 @@
+import crypto from 'node:crypto';
+import type { NextFunction, Request, Response } from 'express';
+import type { UserRole } from '../types/alert.js';
+
+export interface AuthenticatedUser {
+  jti: string;
+  username: string;
+  role: UserRole;
+  expiresAt: string;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: AuthenticatedUser;
+    }
+  }
+}
+
+interface StoredCredential {
+  username: string;
+  role: UserRole;
+  salt: string;
+  hashHex: string;
+}
+
+interface SessionRecord {
+  jti: string;
+  username: string;
+  role: UserRole;
+  expiresAtMs: number;
+  revoked: boolean;
+}
+
+const ROLE_WEIGHT: Record<UserRole, number> = {
+  VIEWER: 1,
+  OPERATOR: 2,
+  ADMIN: 3,
+};
+
+function hashPasscode(passcode: string, saltHex?: string): { salt: string; hashHex: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64);
+  return { salt, hashHex: derived.toString('hex') };
+}
+
+function verifyPasscodeHash(passcode: string, salt: string, expectedHex: string): boolean {
+  try {
+    const derived = crypto.scryptSync(passcode, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function isValidHttpUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function hasMinimumEntropy(secret: string): boolean {
+  return new Set(secret).size >= 4;
+}
+
+export type TrustProxyConfig = boolean | number | string | string[];
+
+export function parseTrustProxySetting(
+  rawInput?: boolean | number | string | string[]
+): TrustProxyConfig {
+  if (rawInput === undefined || rawInput === null || rawInput === false || rawInput === 0) {
+    return false;
+  }
+  if (typeof rawInput === 'number') {
+    if (!Number.isInteger(rawInput) || rawInput < 1 || rawInput > 5) {
+      throw new Error('Invalid SKYALERT_TRUST_PROXY hop count: must be an integer between 1 and 5.');
+    }
+    return rawInput;
+  }
+  if (Array.isArray(rawInput)) {
+    const cleaned = rawInput.map((s) => s.trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : false;
+  }
+  if (rawInput === true) {
+    throw new Error('Unsafe wildcard SKYALERT_TRUST_PROXY=true is forbidden; use explicit hop count (1-5), loopback/uniquelocal, or trusted proxy IPs.');
+  }
+
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed === 'false' || trimmed === '0' || trimmed === 'off') {
+    return false;
+  }
+  if (trimmed === 'true' || trimmed === '*') {
+    throw new Error('Unsafe wildcard SKYALERT_TRUST_PROXY=true is forbidden; use explicit hop count (1-5), loopback/uniquelocal, or trusted proxy IPs.');
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    if (hops < 1 || hops > 5) {
+      throw new Error('Invalid SKYALERT_TRUST_PROXY hop count: must be between 1 and 5.');
+    }
+    return hops;
+  }
+  const namedPresets = new Set(['loopback', 'linklocal', 'uniquelocal']);
+  const tokens = trimmed.split(',').map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 1 && namedPresets.has(tokens[0].toLowerCase())) {
+    return tokens[0].toLowerCase();
+  }
+  for (const tok of tokens) {
+    if (namedPresets.has(tok.toLowerCase())) continue;
+    // Allow IPv4/IPv6 addresses or CIDR notation
+    const base = tok.split('/')[0];
+    if (!/^[0-9a-fA-F:.]+$/.test(base)) {
+      throw new Error(`Invalid SKYALERT_TRUST_PROXY entry: "${tok}".`);
+    }
+  }
+  return tokens.length === 1 ? tokens[0] : tokens;
+}
+
+export class SkyAlertAuthManager {
+  private readonly signingSecret: Buffer;
+  private readonly credentials = new Map<string, StoredCredential>();
+  private readonly sessions = new Map<string, SessionRecord>();
+  private readonly sessionTtlMs: number;
+  private readonly isProduction: boolean;
+  private adminConfiguredFromEnv = false;
+
+  constructor(options?: {
+    nodeEnv?: string;
+    appUrl?: string;
+    sessionSecret?: string;
+    adminPasscode?: string;
+    operatorPasscode?: string;
+    viewerPasscode?: string;
+    sessionTtlMs?: number;
+  }) {
+    const envName = (options?.nodeEnv ?? process.env.NODE_ENV ?? 'development').trim().toLowerCase();
+    this.isProduction = envName === 'production';
+
+    const envSecret = (options?.sessionSecret ?? process.env.SKYALERT_SESSION_SECRET ?? '').trim();
+    const adminPass = (options?.adminPasscode ?? process.env.SKYALERT_ADMIN_PASSCODE ?? '').trim();
+    const operatorPass = (options?.operatorPasscode ?? process.env.SKYALERT_OPERATOR_PASSCODE ?? '').trim();
+    const viewerPass = (options?.viewerPasscode ?? process.env.SKYALERT_VIEWER_PASSCODE ?? '').trim();
+    const appUrl = (options?.appUrl ?? process.env.APP_URL ?? '').trim();
+
+    if (this.isProduction) {
+      if (adminPass.length < 12 || !hasMinimumEntropy(adminPass)) {
+        throw new Error(
+          'FATAL: SKYALERT_ADMIN_PASSCODE (minimum 12 characters with varied characters) is required in production mode.'
+        );
+      }
+      if (envSecret.length < 32 || !hasMinimumEntropy(envSecret)) {
+        throw new Error(
+          'FATAL: SKYALERT_SESSION_SECRET (minimum 32 characters with varied characters) is required in production mode.'
+        );
+      }
+      if (operatorPass && (operatorPass.length < 12 || !hasMinimumEntropy(operatorPass))) {
+        throw new Error(
+          'FATAL: SKYALERT_OPERATOR_PASSCODE must be at least 12 characters when configured in production mode.'
+        );
+      }
+      if (viewerPass && (viewerPass.length < 12 || !hasMinimumEntropy(viewerPass))) {
+        throw new Error(
+          'FATAL: SKYALERT_VIEWER_PASSCODE must be at least 12 characters when configured in production mode.'
+        );
+      }
+      if (!appUrl || appUrl === 'MY_APP_URL' || !isValidHttpUrl(appUrl)) {
+        throw new Error(
+          'FATAL: A valid APP_URL (http:// or https://) is required in production mode for strict Origin enforcement.'
+        );
+      }
+    }
+
+    this.signingSecret =
+      envSecret.length >= 16 ? Buffer.from(envSecret, 'utf-8') : crypto.randomBytes(32);
+
+    this.sessionTtlMs = options?.sessionTtlMs ?? 8 * 60 * 60 * 1000;
+
+    if (adminPass) {
+      this.adminConfiguredFromEnv = true;
+      this.setCredential('admin', 'ADMIN', adminPass);
+    }
+    if (operatorPass) {
+      this.setCredential('operator', 'OPERATOR', operatorPass);
+    }
+    if (viewerPass) {
+      this.setCredential('viewer', 'VIEWER', viewerPass);
+    }
+  }
+
+  private setCredential(username: string, role: UserRole, passcode: string) {
+    const { salt, hashHex } = hashPasscode(passcode);
+    this.credentials.set(username.toLowerCase(), {
+      username,
+      role,
+      salt,
+      hashHex,
+    });
+  }
+
+  isProductionMode(): boolean {
+    return this.isProduction;
+  }
+
+  isBootstrapRequired(): boolean {
+    if (this.isProduction) return false;
+    return !this.adminConfiguredFromEnv && !this.hasAdminAccount();
+  }
+
+  hasAdminAccount(): boolean {
+    for (const cred of this.credentials.values()) {
+      if (cred.role === 'ADMIN') return true;
+    }
+    return false;
+  }
+
+  bootstrapAdmin(passcode: string, username = 'admin'): { ok: boolean; error?: string } {
+    if (this.isProduction) {
+      return { ok: false, error: 'Public administrator bootstrap is disabled in production mode.' };
+    }
+    if (!this.isBootstrapRequired()) {
+      return { ok: false, error: 'Admin account is already initialized.' };
+    }
+    if (!passcode || passcode.length < 10) {
+      return { ok: false, error: 'Administrator passcode must be at least 10 characters.' };
+    }
+    const cleanUser = username.trim().toLowerCase() || 'admin';
+    this.setCredential(cleanUser, 'ADMIN', passcode);
+    return { ok: true };
+  }
+
+  provisionRoleAccount(username: string, role: 'OPERATOR' | 'VIEWER', passcode: string) {
+    const cleanUser = username.trim().toLowerCase();
+    if (cleanUser === 'admin') {
+      throw new Error('Cannot overwrite reserved admin username.');
+    }
+    this.setCredential(cleanUser, role, passcode);
+  }
+
+  authenticate(passcode: string, username?: string): (AuthenticatedUser & { token: string }) | null {
+    const cleanUser = username?.trim().toLowerCase();
+
+    let matched: StoredCredential | null = null;
+    if (cleanUser) {
+      const cred = this.credentials.get(cleanUser);
+      if (cred && verifyPasscodeHash(passcode, cred.salt, cred.hashHex)) {
+        matched = cred;
+      }
+    } else {
+      for (const cred of this.credentials.values()) {
+        if (verifyPasscodeHash(passcode, cred.salt, cred.hashHex)) {
+          matched = cred;
+          break;
+        }
+      }
+    }
+
+    if (!matched) return null;
+
+    return this.issueSession(matched.username, matched.role);
+  }
+
+  issueSession(username: string, role: UserRole, customTtlMs?: number): AuthenticatedUser & { token: string } {
+    const jti = crypto.randomUUID();
+    const now = Date.now();
+    const expiresAtMs = now + (customTtlMs ?? this.sessionTtlMs);
+    const expiresAt = new Date(expiresAtMs).toISOString();
+
+    this.sessions.set(jti, {
+      jti,
+      username,
+      role,
+      expiresAtMs,
+      revoked: false,
+    });
+
+    const payloadObj = {
+      jti,
+      sub: username,
+      role,
+      iat: Math.floor(now / 1000),
+      exp: Math.floor(expiresAtMs / 1000),
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf-8').toString('base64url');
+    const sigB64 = crypto
+      .createHmac('sha256', this.signingSecret)
+      .update(payloadB64)
+      .digest('base64url');
+
+    return {
+      jti,
+      username,
+      role,
+      expiresAt,
+      token: `${payloadB64}.${sigB64}`,
+    };
+  }
+
+  verifyToken(token: string): AuthenticatedUser | null {
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+
+    const [payloadB64, sigB64] = parts;
+    if (!payloadB64 || !sigB64) return null;
+
+    const expectedSig = crypto
+      .createHmac('sha256', this.signingSecret)
+      .update(payloadB64)
+      .digest();
+
+    let actualSig: Buffer;
+    try {
+      actualSig = Buffer.from(sigB64, 'base64url');
+    } catch {
+      return null;
+    }
+
+    if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+      return null;
+    }
+
+    let decoded: { jti?: string; sub?: string; role?: UserRole; exp?: number };
+    try {
+      decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+    } catch {
+      return null;
+    }
+
+    if (!decoded.jti || !decoded.sub || !decoded.role || !decoded.exp) return null;
+
+    const session = this.sessions.get(decoded.jti);
+    if (!session || session.revoked) return null;
+
+    const nowMs = Date.now();
+    if (nowMs >= session.expiresAtMs || nowMs >= decoded.exp * 1000) {
+      this.sessions.delete(decoded.jti);
+      return null;
+    }
+
+    return {
+      jti: session.jti,
+      username: session.username,
+      role: session.role,
+      expiresAt: new Date(session.expiresAtMs).toISOString(),
+    };
+  }
+
+  isSessionActive(jti: string): boolean {
+    const session = this.sessions.get(jti);
+    if (!session || session.revoked) return false;
+    if (Date.now() >= session.expiresAtMs) {
+      this.sessions.delete(jti);
+      return false;
+    }
+    return true;
+  }
+
+  revokeSession(jti: string) {
+    const rec = this.sessions.get(jti);
+    if (rec) {
+      rec.revoked = true;
+      this.sessions.delete(jti);
+    }
+  }
+
+  // Test helper to force-expire a session cleanly without waiting 8 hours
+  forceExpireSessionForTest(jti: string) {
+    const rec = this.sessions.get(jti);
+    if (rec) {
+      rec.expiresAtMs = Date.now() - 1000;
+    }
+  }
+
+  requireAuth = (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const token = authHeader.slice('Bearer '.length).trim();
+    const user = this.verifyToken(token);
+    if (!user) {
+      res.status(401).json({ error: 'Invalid, expired, or revoked session token.' });
+      return;
+    }
+
+    req.user = user;
+    next();
+  };
+
+  requireRole = (minRole: UserRole) => {
+    return (req: Request, res: Response, next: NextFunction) => {
+      if (!req.user) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (ROLE_WEIGHT[req.user.role] < ROLE_WEIGHT[minRole]) {
+        res.status(403).json({ error: `Forbidden: requires ${minRole} privilege or higher.` });
+        return;
+      }
+      next();
+    };
+  };
+}
+
+export interface OriginCsrfOptions {
+  isProduction: boolean;
+  trustProxyEnabled: boolean;
+  appUrl?: string;
+}
+
+function extractHostnameFromHostHeader(hostHeader: string): string | null {
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password) return null;
+    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
+}
+
+export function createOriginAndCsrfValidator(options: OriginCsrfOptions) {
+  const configuredAppUrl = (options.appUrl ?? process.env.APP_URL ?? '').trim();
+  const parsedAppUrl =
+    configuredAppUrl && configuredAppUrl !== 'MY_APP_URL' ? isValidHttpUrl(configuredAppUrl) : null;
+
+  return function validateOriginAndCsrf(req: Request, res: Response, next: NextFunction) {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      next();
+      return;
+    }
+
+    // 1. CSRF custom header enforcement (cannot be forged cleanly by naive cross-origin HTML forms)
+    const csrfHeader = req.headers['x-requested-with'];
+    if (csrfHeader !== 'SkyAlert-UI') {
+      res.status(403).json({ error: 'CSRF validation failed: missing X-Requested-With header.' });
+      return;
+    }
+
+    // 2. Strict Origin validation (rejects missing, null, malformed, or cross-origin Origin headers)
+    const originHeader = req.headers.origin;
+    if (!originHeader || typeof originHeader !== 'string' || originHeader.trim().toLowerCase() === 'null') {
+      res.status(403).json({ error: 'Origin validation failed: valid Origin header is required.' });
+      return;
+    }
+
+    const originUrl = isValidHttpUrl(originHeader.trim());
+    if (!originUrl) {
+      res.status(403).json({ error: 'Origin validation failed: malformed Origin header.' });
+      return;
+    }
+
+    const requestOrigin = originUrl.origin.toLowerCase();
+    const allowedOrigins = new Set<string>();
+
+    if (parsedAppUrl) {
+      allowedOrigins.add(parsedAppUrl.origin.toLowerCase());
+    }
+
+    // In production, enforce canonical APP_URL origin strictly (no Host or X-Forwarded-Host trust).
+    // In non-production, allow same-host HTTPS or loopback HTTP origins (localhost / 127.0.0.1 / ::1),
+    // never arbitrary remote HTTP origins and never downgrading an HTTPS APP_URL's own host.
+    if (!options.isProduction) {
+      const fwdHost = options.trustProxyEnabled
+        ? req.headers['x-forwarded-host']?.toString().split(',')[0].trim()
+        : undefined;
+      const host = (fwdHost || req.headers.host || '').toString().split(',')[0].trim();
+      const fwdProto = options.trustProxyEnabled
+        ? req.headers['x-forwarded-proto']?.toString().split(',')[0].trim().toLowerCase()
+        : undefined;
+      const proto = fwdProto === 'https' || fwdProto === 'http' ? fwdProto : (req.protocol || 'http').toLowerCase();
+
+      if (host) {
+        const hostName = extractHostnameFromHostHeader(host);
+        if (hostName) {
+          const isDowngradeOfAppUrlHost =
+            parsedAppUrl?.protocol === 'https:' &&
+            proto === 'http' &&
+            parsedAppUrl.host.toLowerCase() === host.toLowerCase();
+
+          if (!isDowngradeOfAppUrlHost) {
+            if (proto === 'https' || isLoopbackHost(hostName)) {
+              allowedOrigins.add(`${proto}://${host}`.toLowerCase());
+            }
+          }
+        }
+      }
+    }
+
+    if (!allowedOrigins.has(requestOrigin)) {
+      res.status(403).json({ error: 'Cross-origin or untrusted-origin request rejected.' });
+      return;
+    }
+
+    next();
+  };
+}

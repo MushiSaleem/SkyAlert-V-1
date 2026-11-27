@@ -1,5 +1,5 @@
 import React from 'react';
-import { SystemDaemonStats, SystemDaemonConfig } from '../types/alert';
+import { SystemDaemonStats, PublicSystemDaemonConfig } from '../types/alert';
 import {
   Rss,
   Filter,
@@ -13,7 +13,7 @@ import {
 
 interface PipelineVisualizerProps {
   stats: SystemDaemonStats;
-  config: SystemDaemonConfig;
+  config: PublicSystemDaemonConfig;
 }
 
 export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({ stats, config }) => {

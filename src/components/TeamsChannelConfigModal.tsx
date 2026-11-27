@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { SystemDaemonConfig, IngestedNewsItem } from '../types/alert';
+import React, { useState, useEffect } from 'react';
+import { ConfigUpdatePayload, PublicSystemDaemonConfig, IngestedNewsItem, UserRole } from '../types/alert';
 import {
   X,
   Check,
@@ -7,49 +7,121 @@ import {
   AlertTriangle,
   Info,
   ShieldCheck,
-  Sliders,
   Save,
-  CheckCircle2,
+  Trash2,
+  Lock,
 } from 'lucide-react';
 
 interface TeamsChannelConfigModalProps {
-  config: SystemDaemonConfig;
-  sampleItem: IngestedNewsItem;
+  config: PublicSystemDaemonConfig;
+  userRole: UserRole;
+  sampleItem?: IngestedNewsItem;
   isOpen: boolean;
   onClose: () => void;
-  onSaveConfig: (newConfig: SystemDaemonConfig) => Promise<void>;
-  onTestTeamsWebhook: (webhookUrl: string) => Promise<{ receipt: { dispatched: boolean; responseDetail?: string } }>;
+  onSaveConfig: (patch: ConfigUpdatePayload) => Promise<void>;
+  onTestTeamsWebhook: (webhookUrl?: string) => Promise<{ receipt?: { dispatched: boolean; responseDetail?: string }; error?: string }>;
 }
 
 export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = ({
   config,
-  sampleItem,
+  userRole,
   isOpen,
   onClose,
   onSaveConfig,
   onTestTeamsWebhook,
 }) => {
-  const [localConfig, setLocalConfig] = useState<SystemDaemonConfig>({ ...config });
+  const isAdmin = userRole === 'ADMIN';
+  const [newWebhookInput, setNewWebhookInput] = useState('');
+  const [minSeverity, setMinSeverity] = useState<'MEDIUM' | 'HIGH' | 'CRITICAL'>(config.minSeverity);
+  const [minFlightImpact, setMinFlightImpact] = useState<number>(config.minFlightImpact);
+  const [autoDispatchTeams, setAutoDispatchTeams] = useState<boolean>(config.autoDispatchTeams);
+  const [dedupEnabled, setDedupEnabled] = useState<boolean>(config.dedupEnabled);
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; detail: string } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      setMinSeverity(config.minSeverity);
+      setMinFlightImpact(config.minFlightImpact);
+      setAutoDispatchTeams(config.autoDispatchTeams);
+      setDedupEnabled(config.dedupEnabled);
+      setNewWebhookInput('');
+      setTestResult(null);
+    }
+  }, [isOpen, config.minSeverity, config.minFlightImpact, config.autoDispatchTeams, config.dedupEnabled]);
+
   if (!isOpen) return null;
 
   const handleSave = async () => {
+    if (!isAdmin) {
+      setTestResult({
+        success: false,
+        detail: 'Administrator privileges are required to update pipeline settings.',
+      });
+      return;
+    }
     setIsSaving(true);
+    setTestResult(null);
     try {
-      await onSaveConfig(localConfig);
+      const payload: ConfigUpdatePayload = {
+        minSeverity,
+        minFlightImpact,
+        autoDispatchTeams,
+        dedupEnabled,
+      };
+      if (newWebhookInput.trim()) {
+        payload.msTeamsWebhookUrl = newWebhookInput.trim();
+      }
+      await onSaveConfig(payload);
+      setNewWebhookInput('');
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 2000);
+    } catch (err: unknown) {
+      setTestResult({
+        success: false,
+        detail: err instanceof Error ? err.message : 'Unable to save settings.',
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleClearWebhook = async () => {
+    if (!isAdmin) {
+      setTestResult({
+        success: false,
+        detail: 'Administrator privileges are required to clear the stored webhook.',
+      });
+      return;
+    }
+    setIsSaving(true);
+    setTestResult(null);
+    try {
+      await onSaveConfig({ clearSecrets: ['msTeamsWebhookUrl'] });
+      setNewWebhookInput('');
+      setTestResult({ success: true, detail: 'Stored MS Teams webhook cleared from server.' });
+    } catch (err: unknown) {
+      setTestResult({
+        success: false,
+        detail: err instanceof Error ? err.message : 'Unable to clear stored MS Teams webhook.',
+      });
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleTestPing = async () => {
-    if (!localConfig.msTeamsWebhookUrl) {
+    if (!isAdmin) {
+      setTestResult({
+        success: false,
+        detail: 'Administrator privileges are required to run webhook ping tests.',
+      });
+      return;
+    }
+    const candidate = newWebhookInput.trim();
+    if (!candidate && !config.secrets.msTeamsWebhookUrl.configured) {
       setTestResult({
         success: false,
         detail: 'Please enter a valid MS Teams Webhook URL first.',
@@ -60,11 +132,15 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
     setIsTesting(true);
     setTestResult(null);
     try {
-      const res = await onTestTeamsWebhook(localConfig.msTeamsWebhookUrl);
-      setTestResult({
-        success: res.receipt.dispatched,
-        detail: res.receipt.responseDetail || 'Completed ping test.',
-      });
+      const res = await onTestTeamsWebhook(candidate || undefined);
+      if (res.error) {
+        setTestResult({ success: false, detail: res.error });
+      } else {
+        setTestResult({
+          success: !!res.receipt?.dispatched,
+          detail: res.receipt?.responseDetail || 'Completed ping test.',
+        });
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setTestResult({ success: false, detail: msg });
@@ -98,28 +174,62 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {!isAdmin && (
+            <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-950/30 text-amber-200 flex items-center gap-2 text-[11px]">
+              <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                Read-only view ({userRole}). Administrator privileges are required to modify or test MS Teams channel settings.
+              </span>
+            </div>
+          )}
+
           {/* Webhook URL Input */}
           <div className="space-y-2">
-            <label className="block text-white font-bold">
-              MS Teams Incoming Webhook / Workflow URL:
-            </label>
+            <div className="flex items-center justify-between">
+              <label className="block text-white font-bold">
+                MS Teams Incoming Webhook / Workflow URL (HTTPS):
+              </label>
+              {config.secrets.msTeamsWebhookUrl.configured && (
+                <span className="text-[11px] text-emerald-400">
+                  Saved: {config.secrets.msTeamsWebhookUrl.masked}
+                </span>
+              )}
+            </div>
             <div className="flex gap-2">
               <input
                 type="url"
-                value={localConfig.msTeamsWebhookUrl}
-                onChange={(e) => setLocalConfig({ ...localConfig, msTeamsWebhookUrl: e.target.value })}
-                placeholder="https://outlook.office.com/webhook/... or Power Automate URL"
-                className="flex-1 bg-slate-950 border border-slate-800 focus:border-[#5059C9] text-white rounded-lg px-3 py-2 text-xs outline-none"
+                disabled={!isAdmin}
+                value={newWebhookInput}
+                onChange={(e) => setNewWebhookInput(e.target.value)}
+                placeholder={
+                  config.secrets.msTeamsWebhookUrl.configured
+                    ? `Configured (${config.secrets.msTeamsWebhookUrl.masked}) — paste new URL to rotate`
+                    : 'https://company.webhook.office.com/webhookb2/...'
+                }
+                className="flex-1 bg-slate-950 border border-slate-800 focus:border-[#5059C9] text-white rounded-lg px-3 py-2 text-xs outline-none disabled:opacity-50"
               />
-              <button
-                type="button"
-                onClick={handleTestPing}
-                disabled={isTesting || !localConfig.msTeamsWebhookUrl}
-                className="px-3.5 py-2 bg-[#5059C9] hover:bg-[#5f68dc] text-white font-bold rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-50"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>{isTesting ? 'Pinging...' : 'Test Ping'}</span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={handleTestPing}
+                  disabled={isTesting || isSaving || (!newWebhookInput.trim() && !config.secrets.msTeamsWebhookUrl.configured)}
+                  className="px-3.5 py-2 bg-[#5059C9] hover:bg-[#5f68dc] text-white font-bold rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{isTesting ? 'Pinging...' : 'Test Ping'}</span>
+                </button>
+              )}
+              {isAdmin && config.secrets.msTeamsWebhookUrl.configured && (
+                <button
+                  type="button"
+                  onClick={handleClearWebhook}
+                  disabled={isSaving || isTesting}
+                  className="px-2.5 py-2 bg-red-950/40 hover:bg-red-900/50 border border-red-700/50 text-red-300 rounded-lg flex items-center gap-1 disabled:opacity-50"
+                  title="Clear stored webhook"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -139,7 +249,7 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
               )}
               <div>
                 <strong className="block font-bold">
-                  {testResult.success ? 'Teams Channel Verified!' : 'Teams Dispatch Failed'}
+                  {testResult.success ? 'Teams Channel Verified!' : 'Teams Dispatch Notice'}
                 </strong>
                 <span>{testResult.detail}</span>
               </div>
@@ -156,7 +266,7 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
               <li>In Microsoft Teams, right click your desired alert channel (e.g. <em>#flight-ops</em>).</li>
               <li>Select <strong>Workflows</strong> &gt; search for <strong>"Post to a channel when a webhook request is received"</strong>.</li>
               <li>Or select <strong>Connectors</strong> &gt; add <strong>Incoming Webhook</strong>.</li>
-              <li>Copy the generated Webhook URL and paste it into the field above.</li>
+              <li>Copy the generated HTTPS Webhook URL and paste it into the field above.</li>
             </ol>
           </div>
 
@@ -167,7 +277,6 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
               Noise Filter & Dispatch Rules:
             </h4>
 
-            {/* Severity Threshold */}
             <div>
               <label className="block text-slate-400 mb-1.5">
                 Minimum Disruption Severity to Alert MS Teams:
@@ -175,9 +284,10 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => setLocalConfig({ ...localConfig, minSeverity: 'MEDIUM' })}
-                  className={`p-2.5 rounded-lg border text-center transition-all ${
-                    localConfig.minSeverity === 'MEDIUM'
+                  disabled={!isAdmin}
+                  onClick={() => setMinSeverity('MEDIUM')}
+                  className={`p-2.5 rounded-lg border text-center transition-all disabled:opacity-50 ${
+                    minSeverity === 'MEDIUM'
                       ? 'bg-cyan-950/70 border-cyan-500 text-cyan-200 font-bold'
                       : 'bg-slate-900 border-slate-800 text-slate-400'
                   }`}
@@ -188,9 +298,10 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
 
                 <button
                   type="button"
-                  onClick={() => setLocalConfig({ ...localConfig, minSeverity: 'HIGH' })}
-                  className={`p-2.5 rounded-lg border text-center transition-all ${
-                    localConfig.minSeverity === 'HIGH'
+                  disabled={!isAdmin}
+                  onClick={() => setMinSeverity('HIGH')}
+                  className={`p-2.5 rounded-lg border text-center transition-all disabled:opacity-50 ${
+                    minSeverity === 'HIGH'
                       ? 'bg-amber-950/70 border-amber-500 text-amber-200 font-bold'
                       : 'bg-slate-900 border-slate-800 text-slate-400'
                   }`}
@@ -201,27 +312,26 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
               </div>
             </div>
 
-            {/* Minimum Flight Impact Volume Slider */}
             <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
               <div className="flex items-center justify-between">
                 <span>Minimum Flights Delayed Threshold:</span>
-                <span className="text-cyan-400 font-bold">{localConfig.minFlightImpact} flights</span>
+                <span className="text-cyan-400 font-bold">{minFlightImpact} flights</span>
               </div>
               <input
                 type="range"
                 min="10"
                 max="150"
                 step="5"
-                value={localConfig.minFlightImpact}
-                onChange={(e) => setLocalConfig({ ...localConfig, minFlightImpact: Number(e.target.value) })}
-                className="w-full accent-cyan-500 cursor-pointer"
+                disabled={!isAdmin}
+                value={minFlightImpact}
+                onChange={(e) => setMinFlightImpact(Number(e.target.value))}
+                className="w-full accent-cyan-500 cursor-pointer disabled:opacity-50"
               />
               <p className="text-[10px] text-slate-500">
-                Incidents below {localConfig.minFlightImpact} flights are classified as station noise and dropped.
+                Incidents below {minFlightImpact} flights are classified as station noise and dropped.
               </p>
             </div>
 
-            {/* Automated Dispatch Toggle */}
             <div className="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-800">
               <div>
                 <strong className="block text-white">Automated Teams Dispatch</strong>
@@ -232,30 +342,31 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
               <label className="relative inline-flex items-center cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={localConfig.autoDispatchTeams}
-                  onChange={(e) => setLocalConfig({ ...localConfig, autoDispatchTeams: e.target.checked })}
+                  disabled={!isAdmin}
+                  checked={autoDispatchTeams}
+                  onChange={(e) => setAutoDispatchTeams(e.target.checked)}
                   className="sr-only peer"
                 />
-                <div className="w-10 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#5059C9]"></div>
+                <div className="w-10 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#5059C9] peer-disabled:opacity-50"></div>
               </label>
             </div>
 
-            {/* Stateful Incident Deduplication Toggle */}
             <div className="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-800">
               <div>
                 <strong className="block text-white">Stateful Incident Deduplication</strong>
                 <span className="text-[10px] text-slate-400">
-                  Suppresses duplicate alerts for the same incident if its severity has not changed. Protects company lines from spam.
+                  Suppresses duplicate alerts for the same incident if its severity has not changed.
                 </span>
               </div>
               <label className="relative inline-flex items-center cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={localConfig.dedupEnabled ?? true}
-                  onChange={(e) => setLocalConfig({ ...localConfig, dedupEnabled: e.target.checked })}
+                  disabled={!isAdmin}
+                  checked={dedupEnabled}
+                  onChange={(e) => setDedupEnabled(e.target.checked)}
                   className="sr-only peer"
                 />
-                <div className="w-10 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500"></div>
+                <div className="w-10 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500 peer-disabled:opacity-50"></div>
               </label>
             </div>
           </div>
@@ -278,14 +389,16 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
             >
               Close
             </button>
-            <button
-              onClick={handleSave}
-              disabled={isSaving}
-              className="px-4 py-1.5 text-xs rounded bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold transition-colors flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>{isSaving ? 'Saving...' : 'Save Settings'}</span>
-            </button>
+            {isAdmin && (
+              <button
+                onClick={handleSave}
+                disabled={isSaving}
+                className="px-4 py-1.5 text-xs rounded bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold transition-colors flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{isSaving ? 'Saving...' : 'Save Settings'}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

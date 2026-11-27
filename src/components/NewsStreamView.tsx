@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { IngestedNewsItem, SystemDaemonConfig } from '../types/alert';
+import { IngestedNewsItem, PublicSystemDaemonConfig, UserRole } from '../types/alert';
 import {
   Flame,
   CloudLightning,
@@ -9,11 +9,9 @@ import {
   Send,
   Eye,
   CheckCircle2,
-  Clock,
   Filter,
   Check,
   ExternalLink,
-  ChevronRight,
   AlertTriangle,
   Smartphone,
   Mail,
@@ -22,13 +20,13 @@ import {
   Copy,
   Activity,
   Plane,
-  Globe,
 } from 'lucide-react';
-import { buildWhatsAppShareUrl, formatWhatsAppNotification } from '../utils/notificationFormatters';
+import { formatWhatsAppNotification } from '../utils/notificationFormatters';
 
 interface NewsStreamViewProps {
   newsItems: IngestedNewsItem[];
-  config: SystemDaemonConfig;
+  config: PublicSystemDaemonConfig;
+  userRole: UserRole;
   selectedItem: IngestedNewsItem | null;
   onSelectItem: (item: IngestedNewsItem) => void;
   onOpenTeamsPreview: (item: IngestedNewsItem) => void;
@@ -43,7 +41,7 @@ interface NewsStreamViewProps {
 
 export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
   newsItems,
-  config,
+  userRole,
   selectedItem,
   onSelectItem,
   onOpenTeamsPreview,
@@ -55,6 +53,7 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
   isDispatchingWhatsApp,
   isDispatchingEmail,
 }) => {
+  const canOperate = userRole === 'ADMIN' || userRole === 'OPERATOR';
   const [activeTab, setActiveTab] = useState<'BROADCAST_OUTBOX' | 'RESOLVED' | 'TRACKED_DEDUP' | 'NOISE_QUARANTINE' | 'ALL_FEEDS'>('BROADCAST_OUTBOX');
   const [sourceCategoryFilter, setSourceCategoryFilter] = useState<'ALL' | 'JAPAN_SEISMIC' | 'GDACS_DISASTER' | 'NOAA_WEATHER' | 'IATA_OPS' | 'AIRLINE_FLEET' | 'VOLCANO' | 'PSS_IT'>('ALL');
   const [filterQuery, setFilterQuery] = useState('');
@@ -407,27 +406,40 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                 )}
 
                 {/* Cross-Verification Provenance */}
-                {item.verifiedBy && item.verifiedBy.length > 0 && (
+                {((item.verifiedBy && item.verifiedBy.length > 0) || item.verificationStatus === 'MANUAL_UNVERIFIED' || item.isManualEntry) && (
                   <div className="mt-2 text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-2">
                     <span
-                      className={`font-semibold ${
-                        item.verificationStatus === 'CROSS_VERIFIED'
+                      className={`font-semibold inline-flex items-center gap-1 ${
+                        item.verificationStatus === 'MANUAL_UNVERIFIED' || item.isManualEntry
+                          ? 'text-amber-300'
+                          : item.verificationStatus === 'CROSS_VERIFIED'
                           ? 'text-emerald-400'
                           : item.verificationStatus === 'MULTI_WIRE_CONFIRMED'
                           ? 'text-sky-400'
                           : 'text-cyan-300'
                       }`}
                     >
-                      {item.verificationStatus === 'CROSS_VERIFIED'
-                        ? '✓ Cross-Verified'
-                        : item.verificationStatus === 'MULTI_WIRE_CONFIRMED'
-                        ? '✓ Multi-Wire Confirmed'
-                        : '✓ Official Primary'}
+                      {item.verificationStatus === 'MANUAL_UNVERIFIED' || item.isManualEntry ? (
+                        <>
+                          <AlertTriangle className="w-3 h-3 text-amber-400" />
+                          <span>Manual Entry (Unverified)</span>
+                        </>
+                      ) : item.verificationStatus === 'CROSS_VERIFIED' ? (
+                        '✓ Cross-Verified'
+                      ) : item.verificationStatus === 'MULTI_WIRE_CONFIRMED' ? (
+                        '✓ Multi-Wire Confirmed'
+                      ) : (
+                        '✓ Official Primary'
+                      )}
                     </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-slate-400 truncate max-w-full" title={item.verifiedBy.join(' + ')}>
-                      Sources: {item.verifiedBy.join(' + ')}
-                    </span>
+                    {item.verifiedBy && item.verifiedBy.length > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-slate-400 truncate max-w-full" title={item.verifiedBy.join(' + ')}>
+                          Sources: {item.verifiedBy.join(' + ')}
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -487,14 +499,40 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                       className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
                         item.whatsAppDispatch?.dispatched
                           ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300'
+                          : item.whatsAppDispatch?.status === 'LINK_GENERATED'
+                          ? 'bg-cyan-950/30 border-cyan-500/30 text-cyan-300'
+                          : item.whatsAppDispatch?.status === 'REQUEST_FAILED'
+                          ? 'bg-red-950/30 border-red-500/30 text-red-300'
                           : 'bg-white/[0.02] border-white/[0.06] text-slate-500'
                       }`}
+                      title={item.whatsAppDispatch?.responseDetail || undefined}
                     >
                       <Smartphone className="w-3 h-3 text-emerald-400" />
                       <span>WhatsApp:</span>
                       <span>
-                        {item.whatsAppDispatch?.dispatched ? 'Delivered' : item.isDuplicateDropped ? 'Suppressed' : 'Pending'}
+                        {item.whatsAppDispatch?.dispatched
+                          ? 'Delivered'
+                          : item.whatsAppDispatch?.status === 'LINK_GENERATED'
+                          ? 'Link Ready'
+                          : item.whatsAppDispatch?.status === 'REQUEST_FAILED'
+                          ? 'Failed'
+                          : item.isDuplicateDropped
+                          ? 'Suppressed'
+                          : 'Not Configured'}
                       </span>
+                      {item.whatsAppDispatch?.status === 'LINK_GENERATED' &&
+                        item.whatsAppDispatch.clickToChatUrl?.startsWith('https://wa.me/') && (
+                          <a
+                            href={item.whatsAppDispatch.clickToChatUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex items-center gap-0.5 text-cyan-200 underline hover:text-white ml-1"
+                            title="Open WhatsApp Click-to-Chat draft"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
                     </div>
 
                     {/* MS Teams Badge */}
@@ -502,13 +540,22 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                       className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
                         item.teamsDispatch?.dispatched
                           ? 'bg-indigo-950/30 border-[#5059C9]/30 text-indigo-300'
+                          : item.teamsDispatch?.status === 'REQUEST_FAILED'
+                          ? 'bg-red-950/30 border-red-500/30 text-red-300'
                           : 'bg-white/[0.02] border-white/[0.06] text-slate-500'
                       }`}
+                      title={item.teamsDispatch?.responseDetail || undefined}
                     >
                       <Send className="w-3 h-3 text-[#5059C9]" />
                       <span>MS Teams:</span>
                       <span>
-                        {item.teamsDispatch?.dispatched ? 'Delivered' : item.isDuplicateDropped ? 'Suppressed' : 'Pending'}
+                        {item.teamsDispatch?.dispatched
+                          ? 'Delivered'
+                          : item.teamsDispatch?.status === 'REQUEST_FAILED'
+                          ? 'Failed'
+                          : item.isDuplicateDropped
+                          ? 'Suppressed'
+                          : 'Not Configured'}
                       </span>
                     </div>
 
@@ -517,13 +564,22 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                       className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
                         item.emailDispatch?.dispatched
                           ? 'bg-sky-950/30 border-sky-500/30 text-sky-300'
+                          : item.emailDispatch?.status === 'REQUEST_FAILED'
+                          ? 'bg-red-950/30 border-red-500/30 text-red-300'
                           : 'bg-white/[0.02] border-white/[0.06] text-slate-500'
                       }`}
+                      title={item.emailDispatch?.responseDetail || 'Email transport not configured in Stage 1'}
                     >
                       <Mail className="w-3 h-3 text-sky-400" />
                       <span>Email:</span>
                       <span>
-                        {item.emailDispatch?.dispatched ? 'Delivered' : item.isDuplicateDropped ? 'Suppressed' : 'Pending'}
+                        {item.emailDispatch?.dispatched
+                          ? 'Delivered'
+                          : item.emailDispatch?.status === 'REQUEST_FAILED'
+                          ? 'Failed'
+                          : item.isDuplicateDropped
+                          ? 'Suppressed'
+                          : 'Not Configured'}
                       </span>
                     </div>
                   </div>
@@ -551,7 +607,7 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                       <span>Preview Card</span>
                     </button>
 
-                    {onResolveItem && item.status !== 'RESOLVED' && !item.isFilteredOut && (
+                    {canOperate && onResolveItem && item.status !== 'RESOLVED' && !item.isFilteredOut && (
                       <button
                         onClick={() => onResolveItem(item.id)}
                         className="px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] flex items-center gap-1 transition-all"
@@ -562,7 +618,7 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                       </button>
                     )}
 
-                    {onDispatchToWhatsApp && (
+                    {canOperate && onDispatchToWhatsApp && (
                       <button
                         onClick={() => onDispatchToWhatsApp(item.id)}
                         disabled={isDispatchingWhatsApp === item.id}
@@ -577,20 +633,22 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                       </button>
                     )}
 
-                    <button
-                      onClick={() => onDispatchToTeams(item.id)}
-                      disabled={isDispatching === item.id}
-                      className="px-2.5 py-1 rounded-lg bg-[#5059C9]/20 hover:bg-[#5059C9]/30 text-[#9da5ff] border border-[#5059C9]/40 text-[11px] flex items-center gap-1 transition-all"
-                    >
-                      {isDispatching === item.id ? (
-                        <RefreshCw className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <Send className="w-3 h-3 text-[#5059C9]" />
-                      )}
-                      <span>Push Teams</span>
-                    </button>
+                    {canOperate && (
+                      <button
+                        onClick={() => onDispatchToTeams(item.id)}
+                        disabled={isDispatching === item.id}
+                        className="px-2.5 py-1 rounded-lg bg-[#5059C9]/20 hover:bg-[#5059C9]/30 text-[#9da5ff] border border-[#5059C9]/40 text-[11px] flex items-center gap-1 transition-all"
+                      >
+                        {isDispatching === item.id ? (
+                          <RefreshCw className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Send className="w-3 h-3 text-[#5059C9]" />
+                        )}
+                        <span>Push Teams</span>
+                      </button>
+                    )}
 
-                    {onDispatchToEmail && (
+                    {canOperate && onDispatchToEmail && (
                       <button
                         onClick={() => onDispatchToEmail(item.id)}
                         disabled={isDispatchingEmail === item.id}

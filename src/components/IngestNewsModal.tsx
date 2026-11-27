@@ -29,6 +29,7 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
   const [source, setSource] = useState('Reuters Global Aviation Wire');
   const [category, setCategory] = useState<IngestedNewsItem['sourceCategory']>('VOLCANO_VAAC');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resultItem, setResultItem] = useState<IngestedNewsItem | null>(null);
 
   if (!isOpen) return null;
@@ -38,10 +39,13 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
     if (!headline.trim()) return;
 
     setIsSubmitting(true);
+    setErrorMessage(null);
     setResultItem(null);
     try {
       const item = await onIngestNews(headline, summary, source, category);
       setResultItem(item);
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to ingest news alert.');
     } finally {
       setIsSubmitting(false);
     }
@@ -54,10 +58,13 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
     pCategory: IngestedNewsItem['sourceCategory']
   ) => {
     setIsSubmitting(true);
+    setErrorMessage(null);
     setResultItem(null);
     try {
       const item = await onIngestNews(pHeadline, pSummary, pSource, pCategory);
       setResultItem(item);
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to run preset news ingestion.');
     } finally {
       setIsSubmitting(false);
     }
@@ -253,6 +260,17 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
             </form>
           </div>
 
+          {/* Error Notice */}
+          {errorMessage && (
+            <div className="p-3 rounded-xl border border-red-500/50 bg-red-950/40 text-red-200 flex items-start gap-2 text-xs">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <strong className="block font-semibold text-red-100">Ingestion Failed</strong>
+                <span>{errorMessage}</span>
+              </div>
+            </div>
+          )}
+
           {/* Result Card */}
           {resultItem && (
             <div
@@ -286,13 +304,31 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
                 {resultItem.filterReason}
               </p>
 
-              <div className="text-[11px] font-bold text-slate-400">
-                Teams Webhook Status:{' '}
-                <span className={resultItem.isFilteredOut ? 'text-amber-400' : 'text-emerald-400'}>
-                  {resultItem.isFilteredOut
-                    ? 'BLOCKED (0 spam sent to Teams)'
-                    : 'DISPATCHED (Adaptive Card sent to Teams)'}
-                </span>
+              <div className="text-[11px] font-bold text-slate-400 space-y-1">
+                <div>
+                  Provenance:{' '}
+                  <span className="text-amber-300">MANUAL_UNVERIFIED (Operator Submitted)</span>
+                </div>
+                <div>
+                  Teams Webhook Status:{' '}
+                  <span
+                    className={
+                      resultItem.isFilteredOut
+                        ? 'text-amber-400'
+                        : resultItem.teamsDispatch?.dispatched
+                        ? 'text-emerald-400'
+                        : 'text-slate-300'
+                    }
+                  >
+                    {resultItem.isFilteredOut
+                      ? 'BLOCKED (0 alerts sent to Teams)'
+                      : resultItem.teamsDispatch?.dispatched
+                      ? 'DISPATCHED (MessageCard accepted by Teams)'
+                      : resultItem.teamsDispatch?.status === 'REQUEST_FAILED'
+                      ? `FAILED (${resultItem.teamsDispatch.responseDetail || 'Dispatch failed'})`
+                      : 'NOT CONFIGURED (No Teams webhook linked)'}
+                  </span>
+                </div>
               </div>
             </div>
           )}

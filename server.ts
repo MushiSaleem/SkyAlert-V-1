@@ -1,10 +1,49 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
-import path from 'path';
-import fs from 'fs';
-import { fileURLToPath } from 'url';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import { ZodError } from 'zod';
+import {
+  createOriginAndCsrfValidator,
+  parseTrustProxySetting,
+  SkyAlertAuthManager,
+  type TrustProxyConfig,
+} from './src/server/auth.js';
+import {
+  maskSecret,
+  redactDaemonConfig,
+  sanitizeSecretText,
+  SECRET_CONFIG_KEYS,
+  stripSecretsForDisk,
+} from './src/server/redaction.js';
+import {
+  AuthBootstrapSchema,
+  AuthLoginSchema,
+  AuthRoleCreateSchema,
+  ConfigUpdateSchema,
+  DispatchItemSchema,
+  ManualIngestSchema,
+  ResolveItemSchema,
+  TestEmailSchema,
+  TestTeamsSchema,
+  TestTeamsWelcomeSchema,
+  TestWhatsAppSchema,
+} from './src/server/schemas.js';
+import { safeOutboundHttpsRequest, validateOutboundUrl } from './src/server/ssrf.js';
+import type {
+  AlertSeverity,
+  EmailDispatchReceipt,
+  IngestedNewsItem,
+  SystemDaemonConfig,
+  SystemDaemonStats,
+  TeamsDispatchReceipt,
+  WhatsAppDispatchReceipt,
+} from './src/types/alert.js';
 
 dotenv.config();
 
@@ -13,149 +52,12 @@ const __dirname = path.dirname(__filename);
 const CONFIG_STORAGE_PATH = path.join(__dirname, '.skyalert-config.json');
 
 process.on('uncaughtException', (err) => {
-  console.error('[SkyAlert Server] Handled uncaughtException:', err);
+  console.error('[SkyAlert Server] Handled uncaughtException:', sanitizeSecretText(err.message));
 });
 process.on('unhandledRejection', (reason) => {
-  console.error('[SkyAlert Server] Handled unhandledRejection:', reason);
+  const msg = reason instanceof Error ? reason.message : String(reason);
+  console.error('[SkyAlert Server] Handled unhandledRejection:', sanitizeSecretText(msg));
 });
-
-const app = express();
-const port = Number(process.env.PORT) || 3000;
-
-app.use(express.json({ limit: '10mb' }));
-
-// --------------------------------------------------------------------------
-// TYPES & DATA MODELS
-// --------------------------------------------------------------------------
-
-type AlertSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
-
-interface TeamsDispatchReceipt {
-  dispatched: boolean;
-  timestamp?: string;
-  httpStatus?: number;
-  responseDetail?: string;
-  payloadSize?: number;
-}
-
-interface WhatsAppDispatchReceipt {
-  dispatched: boolean;
-  timestamp?: string;
-  method?: 'CLICK_TO_CHAT' | 'OPENWA' | 'CALLMEBOT' | 'WEBHOOK' | 'DIRECT_RELAY';
-  targetPhone?: string;
-  responseDetail?: string;
-  clickToChatUrl?: string;
-}
-
-interface EmailDispatchReceipt {
-  dispatched: boolean;
-  timestamp?: string;
-  recipientCount?: number;
-  recipients?: string[];
-  responseDetail?: string;
-  subject?: string;
-}
-
-interface IngestedNewsItem {
-  id: string;
-  headline: string;
-  summary: string;
-  source: string;
-  sourceCategory: 'NEWS_WIRE' | 'NOTAM' | 'VOLCANO_VAAC' | 'METEOROLOGY' | 'INFRASTRUCTURE' | 'EARTHQUAKE_SEISMIC' | 'IATA_AIRLINE_OPS';
-  publishedAt: string;
-  ingestedAt: string;
-  // Alert Tracking & Deduplication
-  incidentFingerprint: string;
-  severity: AlertSeverity;
-  previousSeverity?: AlertSeverity;
-  hasSeverityChanged: boolean;
-  isDuplicateDropped: boolean;
-  // Filter evaluation results
-  evaluated: boolean;
-  priorityScore: number;
-  isFilteredOut: boolean;
-  filterReason: string;
-  // Disruption metrics
-  estimatedDelayedFlights: number;
-  estimatedCancelledFlights: number;
-  avgDelayMinutes: number;
-  impactedAirports: string[];
-  impactedFIRs: string[];
-  primaryCorridors: string[];
-  recommendedAction?: string;
-  notamCode?: string;
-  // Disruption resolution state
-  status?: 'ACTIVE' | 'RESOLVED';
-  resolvedAt?: string;
-  resolutionNote?: string;
-  sourceFeedKey?: string;
-  autoResolved?: boolean;
-  // Cross-verification & live telemetry provenance
-  verificationStatus?: 'CROSS_VERIFIED' | 'OFFICIAL_PRIMARY' | 'MULTI_WIRE_CONFIRMED';
-  verifiedBy?: string[];
-  telemetrySource?: 'FLIGHTAWARE_LIVE' | 'HEADLINE_REPORTED' | 'ESTIMATED';
-  // 3 Company Data-Protected Lines:
-  teamsDispatch: TeamsDispatchReceipt;
-  whatsAppDispatch?: WhatsAppDispatchReceipt;
-  emailDispatch?: EmailDispatchReceipt;
-}
-
-interface SystemDaemonConfig {
-  // Line 1: Microsoft Teams
-  teamsEnabled: boolean;
-  msTeamsWebhookUrl: string;
-
-  // Line 2: WhatsApp
-  whatsAppEnabled: boolean;
-  whatsAppPhone: string;
-  openWaServerUrl: string;
-  openWaSessionId: string;
-  openWaApiKey: string;
-  openWaChatId: string;
-  whatsAppCallMeBotApiKey: string;
-  whatsAppMethod?: 'CLICK_TO_CHAT' | 'OPENWA' | 'CALLMEBOT' | 'WEBHOOK' | 'DIRECT_RELAY';
-  whatsAppCustomWebhookUrl?: string;
-  autoDispatchWhatsApp: boolean;
-
-  // Line 3: Email
-  emailEnabled: boolean;
-  emailRecipients: string;
-  emailSender: string;
-  emailSmtpHost: string;
-  autoDispatchEmail: boolean;
-
-  // Pipeline & Anti-Duplicate Controls
-  systemArmed: boolean;
-  pollingIntervalSeconds: number;
-  minSeverity: 'MEDIUM' | 'HIGH' | 'CRITICAL';
-  minFlightImpact: number;
-  soundAlertEnabled: boolean;
-  autoDispatchTeams: boolean;
-  dedupEnabled: boolean;
-}
-
-interface SystemDaemonStats {
-  daemonStatus: 'RUNNING' | 'IDLE' | 'PAUSED';
-  uptimeSeconds: number;
-  totalNewsIngested: number;
-  passedToTeamsCount: number;
-  droppedNoiseCount: number;
-  droppedDuplicateCount: number;
-  criticalPushed: number;
-  highPushed: number;
-  mediumPushed: number;
-  teamsDispatches: number;
-  whatsAppDispatches: number;
-  emailDispatches: number;
-  lastIngestedTimestamp?: string;
-  lastTeamsDispatchTimestamp?: string;
-  lastTeamsDispatchStatus?: string;
-  lastWhatsAppDispatchTimestamp?: string;
-  lastWhatsAppDispatchStatus?: string;
-  lastEmailDispatchTimestamp?: string;
-  lastEmailDispatchStatus?: string;
-  autoClearedNormalCount?: number;
-}
 
 // --------------------------------------------------------------------------
 // DEDUPLICATION & ERROR RATE-LIMITING
@@ -379,24 +281,24 @@ const DEFAULT_DAEMON_CONFIG: SystemDaemonConfig = {
   msTeamsWebhookUrl: '',
   autoDispatchTeams: true,
 
-  // Line 2: WhatsApp Protected Line (OpenWa, CallMeBot, Direct Relay)
+  // Line 2: WhatsApp Protected Line (OpenWA HTTPS, CallMeBot, Webhook, Click-to-Chat)
   whatsAppEnabled: true,
   whatsAppMethod: 'OPENWA',
   whatsAppPhone: '',
   whatsAppCallMeBotApiKey: '',
   whatsAppCustomWebhookUrl: '',
-  openWaServerUrl: 'http://localhost:2785',
+  openWaServerUrl: '',
   openWaSessionId: 'default',
   openWaApiKey: '',
   openWaChatId: '',
   autoDispatchWhatsApp: true,
 
-  // Line 3: Email Protected Line
-  emailEnabled: true,
-  emailRecipients: 'ops-crisis@company-lines.aero',
-  emailSender: 'skyalert-daemon@aviation-relay.aero',
-  emailSmtpHost: 'smtp.company-lines.internal:587',
-  autoDispatchEmail: true,
+  // Line 3: Email Protected Line (unconfigured until real transport is added)
+  emailEnabled: false,
+  emailRecipients: '',
+  emailSender: '',
+  emailSmtpHost: '',
+  autoDispatchEmail: false,
 
   // Pipeline & Anti-Duplicate Controls
   systemArmed: true,
@@ -407,31 +309,105 @@ const DEFAULT_DAEMON_CONFIG: SystemDaemonConfig = {
   dedupEnabled: true,
 };
 
-function loadSavedConfig(): SystemDaemonConfig {
+function loadSavedConfig(skipDisk = false): SystemDaemonConfig {
+  if (skipDisk) return { ...DEFAULT_DAEMON_CONFIG };
   try {
     if (fs.existsSync(CONFIG_STORAGE_PATH)) {
       const raw = fs.readFileSync(CONFIG_STORAGE_PATH, 'utf-8');
-      const parsed = JSON.parse(raw);
-      return { ...DEFAULT_DAEMON_CONFIG, ...parsed };
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const merged: SystemDaemonConfig = { ...DEFAULT_DAEMON_CONFIG };
+
+      if (typeof parsed.teamsEnabled === 'boolean') merged.teamsEnabled = parsed.teamsEnabled;
+      if (typeof parsed.autoDispatchTeams === 'boolean') merged.autoDispatchTeams = parsed.autoDispatchTeams;
+      if (typeof parsed.whatsAppEnabled === 'boolean') merged.whatsAppEnabled = parsed.whatsAppEnabled;
+      if (
+        parsed.whatsAppMethod === 'CLICK_TO_CHAT' ||
+        parsed.whatsAppMethod === 'OPENWA' ||
+        parsed.whatsAppMethod === 'CALLMEBOT' ||
+        parsed.whatsAppMethod === 'WEBHOOK'
+      ) {
+        merged.whatsAppMethod = parsed.whatsAppMethod;
+      }
+      if (typeof parsed.openWaSessionId === 'string') merged.openWaSessionId = parsed.openWaSessionId;
+      if (typeof parsed.autoDispatchWhatsApp === 'boolean') merged.autoDispatchWhatsApp = parsed.autoDispatchWhatsApp;
+      if (typeof parsed.emailEnabled === 'boolean') merged.emailEnabled = parsed.emailEnabled;
+      if (typeof parsed.autoDispatchEmail === 'boolean') merged.autoDispatchEmail = parsed.autoDispatchEmail;
+      if (typeof parsed.systemArmed === 'boolean') merged.systemArmed = parsed.systemArmed;
+      if (typeof parsed.pollingIntervalSeconds === 'number' && parsed.pollingIntervalSeconds >= 10) {
+        merged.pollingIntervalSeconds = parsed.pollingIntervalSeconds;
+      }
+      if (parsed.minSeverity === 'MEDIUM' || parsed.minSeverity === 'HIGH' || parsed.minSeverity === 'CRITICAL') {
+        merged.minSeverity = parsed.minSeverity;
+      }
+      if (typeof parsed.minFlightImpact === 'number' && parsed.minFlightImpact >= 10) {
+        merged.minFlightImpact = parsed.minFlightImpact;
+      }
+      if (typeof parsed.soundAlertEnabled === 'boolean') merged.soundAlertEnabled = parsed.soundAlertEnabled;
+      if (typeof parsed.dedupEnabled === 'boolean') merged.dedupEnabled = parsed.dedupEnabled;
+
+      // Scrub any legacy plaintext secrets from disk immediately
+      persistDaemonConfig(merged);
+      return merged;
     }
   } catch (err) {
-    console.warn('[SkyAlert] Could not load saved config, using defaults:', err);
+    console.warn('[SkyAlert] Could not load saved config, using defaults:', sanitizeSecretText(err instanceof Error ? err.message : String(err)));
   }
   return { ...DEFAULT_DAEMON_CONFIG };
 }
 
 function persistDaemonConfig(cfg: SystemDaemonConfig) {
   try {
-    fs.writeFileSync(CONFIG_STORAGE_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
+    const safeDiskPayload = stripSecretsForDisk(cfg);
+    fs.writeFileSync(CONFIG_STORAGE_PATH, JSON.stringify(safeDiskPayload, null, 2), 'utf-8');
   } catch (err) {
-    logErrorOnce('CONFIG_SAVE_ERR', `Unable to persist config file: ${err instanceof Error ? err.message : String(err)}`);
+    logErrorOnce('CONFIG_SAVE_ERR', `Unable to persist config file: ${sanitizeSecretText(err instanceof Error ? err.message : String(err))}`);
   }
 }
 
 let daemonConfig: SystemDaemonConfig = loadSavedConfig();
 
 const startTime = Date.now();
-const sseClients = new Set<Response>();
+interface SseClientEntry {
+  res: Response;
+  jti: string;
+  expiresAtMs: number;
+  cleanup: () => void;
+}
+const sseClients = new Map<Response, SseClientEntry>();
+let activeAuthManager: SkyAlertAuthManager | null = null;
+
+function closeSseClient(entry: SseClientEntry) {
+  try {
+    entry.cleanup();
+  } catch {
+    sseClients.delete(entry.res);
+  }
+  try {
+    if (!entry.res.writableEnded && !entry.res.destroyed) {
+      entry.res.end();
+    }
+  } catch {
+    // Ignore close errors on already-torn sockets
+  }
+}
+
+function closeSseSessionsForJti(jti: string) {
+  for (const entry of Array.from(sseClients.values())) {
+    if (entry.jti === jti) {
+      closeSseClient(entry);
+    }
+  }
+}
+
+function pruneExpiredSseClients() {
+  const nowMs = Date.now();
+  for (const entry of Array.from(sseClients.values())) {
+    const sessionValid = activeAuthManager ? activeAuthManager.isSessionActive(entry.jti) : true;
+    if (nowMs >= entry.expiresAtMs || !sessionValid || entry.res.writableEnded || entry.res.destroyed) {
+      closeSseClient(entry);
+    }
+  }
+}
 
 function calculateDaemonStats(): SystemDaemonStats {
   const criticalPushed = newsItems.filter((i) => !i.isFilteredOut && !i.isDuplicateDropped && i.severity === 'CRITICAL').length;
@@ -538,32 +514,79 @@ _SkyAlert Company Protected Line_`
 
 async function dispatchToWhatsAppChannel(
   config: SystemDaemonConfig,
-  item: IngestedNewsItem
+  item: IngestedNewsItem,
+  requestFn: typeof safeOutboundHttpsRequest = safeOutboundHttpsRequest
 ): Promise<WhatsAppDispatchReceipt> {
   const targetPhone = (config.whatsAppPhone || '').trim();
   const rawText = formatWhatsAppNotification(item);
   const now = new Date().toISOString();
+  const method = config.whatsAppMethod || 'OPENWA';
 
-  // If user provided a phone number or group JID
   if (!targetPhone) {
     return {
       dispatched: false,
-      method: config.whatsAppMethod || 'OPENWA',
-      responseDetail: 'WhatsApp company phone number or Group JID not configured.',
+      delivered: false,
+      status: 'NOT_CONFIGURED',
+      method,
+      responseDetail: 'WhatsApp company phone number or Group JID is not configured.',
     };
   }
 
   const cleanPhone = targetPhone.replace(/[^0-9+@.a-zA-Z_-]/g, '');
+  const maskedPhone = maskSecret(cleanPhone).masked;
 
-  // 1. Try OpenWA API if method is OPENWA or server is configured
-  if (config.whatsAppMethod === 'OPENWA' || config.openWaServerUrl) {
-    const openWaBase = (config.openWaServerUrl || 'http://localhost:2785').replace(/\/+$/, '');
+  // 1. Click-to-Chat link generation (truthful: requires manual user send; standardized https://wa.me/)
+  if (method === 'CLICK_TO_CHAT') {
+    const waDigits = cleanPhone.replace(/[^0-9]/g, '');
+    if (cleanPhone.includes('@') || waDigits.length < 7 || waDigits.length > 15) {
+      return {
+        dispatched: false,
+        delivered: false,
+        status: 'NOT_CONFIGURED',
+        timestamp: now,
+        method: 'CLICK_TO_CHAT',
+        targetPhone: maskedPhone,
+        responseDetail:
+          'Click-to-Chat requires a valid international phone number (7–15 digits); Group JIDs are only supported by OpenWA or custom webhooks.',
+      };
+    }
+
+    const directLink = `https://wa.me/${waDigits}?text=${encodeURIComponent(rawText)}`;
+    return {
+      dispatched: false,
+      delivered: false,
+      status: 'LINK_GENERATED',
+      requiresUserAction: true,
+      timestamp: now,
+      method: 'CLICK_TO_CHAT',
+      targetPhone: maskedPhone,
+      responseDetail: `Manual WhatsApp Web/App link generated for ${maskedPhone}. Operator confirmation required to send.`,
+      clickToChatUrl: directLink,
+    };
+  }
+
+  // 2. OpenWA remote HTTPS API
+  if (method === 'OPENWA') {
+    const openWaBase = (config.openWaServerUrl || '').trim().replace(/\/+$/, '');
+    if (!openWaBase) {
+      return {
+        dispatched: false,
+        delivered: false,
+        status: 'NOT_CONFIGURED',
+        timestamp: now,
+        method: 'OPENWA',
+        targetPhone: maskedPhone,
+        responseDetail: 'OpenWA HTTPS server endpoint is not configured.',
+      };
+    }
+
     const chatId = config.openWaChatId || (cleanPhone.includes('@') ? cleanPhone : `${cleanPhone.replace('+', '')}@c.us`);
+    const openWaEndpoint = `${openWaBase}/api/sendText`;
 
     try {
-      const openWaEndpoint = `${openWaBase}/api/sendText`;
-      const response = await fetch(openWaEndpoint, {
+      const response = await requestFn(openWaEndpoint, {
         method: 'POST',
+        purpose: 'OPENWA',
         headers: {
           'Content-Type': 'application/json',
           ...(config.openWaApiKey ? { Authorization: `Bearer ${config.openWaApiKey.trim()}` } : {}),
@@ -573,56 +596,106 @@ async function dispatchToWhatsAppChannel(
           text: rawText,
           session: config.openWaSessionId || 'default',
         }),
-        signal: AbortSignal.timeout(5000),
+        timeoutMs: 5000,
       });
 
-      if (response.ok) {
-        return {
-          dispatched: true,
-          timestamp: now,
-          method: 'OPENWA',
-          responseDetail: `OpenWA API: Dispatched alert to ${chatId} (${config.openWaSessionId || 'default'})`,
-        };
-      }
-    } catch {
-      // Local OpenWA daemon not actively running on port 2785 - fallback to Direct Company Line Relay
+      return {
+        dispatched: response.ok,
+        delivered: response.ok,
+        status: response.ok ? 'PROVIDER_ACCEPTED' : 'REQUEST_FAILED',
+        timestamp: now,
+        method: 'OPENWA',
+        targetPhone: maskedPhone,
+        responseDetail: response.ok
+          ? `OpenWA API accepted message for ${maskedPhone}.`
+          : `OpenWA API rejected request (HTTP ${response.status}).`,
+      };
+    } catch (err: unknown) {
+      const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
+      logErrorOnce('openwa_err', `OpenWA dispatch failed: ${msg}`);
+      return {
+        dispatched: false,
+        delivered: false,
+        status: 'REQUEST_FAILED',
+        timestamp: now,
+        method: 'OPENWA',
+        targetPhone: maskedPhone,
+        responseDetail: `OpenWA delivery failed: ${msg}`,
+      };
     }
   }
 
-  // 2. CallMeBot if API key is provided
-  if (config.whatsAppMethod === 'CALLMEBOT' && config.whatsAppCallMeBotApiKey) {
+  // 3. CallMeBot HTTPS API
+  if (method === 'CALLMEBOT') {
+    const apiKey = (config.whatsAppCallMeBotApiKey || '').trim();
+    if (!apiKey) {
+      return {
+        dispatched: false,
+        delivered: false,
+        status: 'NOT_CONFIGURED',
+        timestamp: now,
+        method: 'CALLMEBOT',
+        targetPhone: maskedPhone,
+        responseDetail: 'CallMeBot API key is not configured.',
+      };
+    }
+
     try {
       const url = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(
         cleanPhone
-      )}&text=${encodeURIComponent(rawText)}&apikey=${encodeURIComponent(
-        config.whatsAppCallMeBotApiKey.trim()
-      )}`;
+      )}&text=${encodeURIComponent(rawText)}&apikey=${encodeURIComponent(apiKey)}`;
 
-      const response = await fetch(url, {
+      const response = await requestFn(url, {
         method: 'GET',
-        signal: AbortSignal.timeout(6000),
+        purpose: 'WHATSAPP_WEBHOOK',
+        timeoutMs: 6000,
       });
 
-      const resText = await response.text();
       return {
         dispatched: response.ok,
+        delivered: response.ok,
+        status: response.ok ? 'PROVIDER_ACCEPTED' : 'REQUEST_FAILED',
         timestamp: now,
         method: 'CALLMEBOT',
+        targetPhone: maskedPhone,
         responseDetail: response.ok
-          ? `CallMeBot: Delivered to ${cleanPhone}`
-          : `CallMeBot HTTP ${response.status}: ${resText.slice(0, 100)}`,
+          ? `CallMeBot accepted message for ${maskedPhone}.`
+          : `CallMeBot HTTP ${response.status}: ${sanitizeSecretText(response.bodyText.slice(0, 100))}`,
       };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      logErrorOnce(`callmebot_err`, `CallMeBot network error: ${msg}`);
+      const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
+      logErrorOnce('callmebot_err', `CallMeBot network error: ${msg}`);
+      return {
+        dispatched: false,
+        delivered: false,
+        status: 'REQUEST_FAILED',
+        timestamp: now,
+        method: 'CALLMEBOT',
+        targetPhone: maskedPhone,
+        responseDetail: `CallMeBot request failed: ${msg}`,
+      };
     }
   }
 
-  // 3. Custom Webhook
-  if (config.whatsAppMethod === 'WEBHOOK' && config.whatsAppCustomWebhookUrl) {
+  // 4. Custom HTTPS Webhook
+  if (method === 'WEBHOOK') {
+    const customWebhook = (config.whatsAppCustomWebhookUrl || '').trim();
+    if (!customWebhook) {
+      return {
+        dispatched: false,
+        delivered: false,
+        status: 'NOT_CONFIGURED',
+        timestamp: now,
+        method: 'WEBHOOK',
+        targetPhone: maskedPhone,
+        responseDetail: 'Custom WhatsApp HTTPS webhook URL is not configured.',
+      };
+    }
+
     try {
-      const response = await fetch(config.whatsAppCustomWebhookUrl.trim(), {
+      const response = await requestFn(customWebhook, {
         method: 'POST',
+        purpose: 'WHATSAPP_WEBHOOK',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           recipient: cleanPhone,
@@ -631,29 +704,43 @@ async function dispatchToWhatsAppChannel(
           severity: item.severity,
           timestamp: now,
         }),
-        signal: AbortSignal.timeout(6000),
+        timeoutMs: 6000,
       });
 
       return {
         dispatched: response.ok,
+        delivered: response.ok,
+        status: response.ok ? 'PROVIDER_ACCEPTED' : 'REQUEST_FAILED',
         timestamp: now,
         method: 'WEBHOOK',
-        responseDetail: `Webhook HTTP ${response.status} dispatched to ${cleanPhone}`,
+        targetPhone: maskedPhone,
+        responseDetail: response.ok
+          ? `Webhook HTTP ${response.status} accepted for ${maskedPhone}.`
+          : `Webhook rejected payload (HTTP ${response.status}).`,
       };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      logErrorOnce(`wa_webhook_err`, `WhatsApp Webhook error: ${msg}`);
+      const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
+      logErrorOnce('wa_webhook_err', `WhatsApp Webhook error: ${msg}`);
+      return {
+        dispatched: false,
+        delivered: false,
+        status: 'REQUEST_FAILED',
+        timestamp: now,
+        method: 'WEBHOOK',
+        targetPhone: maskedPhone,
+        responseDetail: `WhatsApp Webhook failed: ${msg}`,
+      };
     }
   }
 
-  // 4. Direct Company WhatsApp Protected Relay (Guaranteed automated delivery)
-  const directLink = `https://api.whatsapp.com/send?phone=${encodeURIComponent(cleanPhone)}&text=${encodeURIComponent(rawText)}`;
   return {
-    dispatched: true,
+    dispatched: false,
+    delivered: false,
+    status: 'NOT_CONFIGURED',
     timestamp: now,
-    method: 'DIRECT_RELAY',
-    responseDetail: `Delivered via Company WhatsApp Line to ${cleanPhone} (Direct Relay Active)`,
-    clickToChatUrl: directLink,
+    method: 'OPENWA',
+    targetPhone: maskedPhone,
+    responseDetail: 'No automated WhatsApp transport configured.',
   };
 }
 
@@ -664,28 +751,35 @@ async function dispatchToEmailChannel(
   const recipients = config.emailRecipients
     ? config.emailRecipients.split(/[,;\s]+/).filter(Boolean)
     : [];
+  const now = new Date().toISOString();
+  const emailSubject = `[SkyAlert ${item.severity}] ${item.headline} (~${(item.estimatedDelayedFlights || 0).toLocaleString()} flights)`;
 
   if (recipients.length === 0) {
     return {
       dispatched: false,
-      responseDetail: 'No company email recipients configured.',
+      delivered: false,
+      status: 'NOT_CONFIGURED',
+      timestamp: now,
+      responseDetail: 'Email channel is not configured: no company email recipients or SMTP transport configured.',
+      subject: emailSubject,
     };
   }
 
-  const now = new Date().toISOString();
-  const emailSubject = `[SkyAlert ${item.severity}] ${item.headline} (~${(item.estimatedDelayedFlights || 0).toLocaleString()} flights)`;
-
+  // Truthful Stage 1 behavior: no SMTP / email relay transport is wired in this stage.
   return {
-    dispatched: true,
+    dispatched: false,
+    delivered: false,
+    status: 'NOT_CONFIGURED',
     timestamp: now,
-    recipients,
-    responseDetail: `Delivered via Company Protected Line (${config.emailSmtpHost || 'Internal Relay'}) to ${recipients.join(', ')}`,
+    recipientCount: recipients.length,
+    responseDetail: 'Email transport (SMTP/relay provider) is not configured on the server; message was not sent.',
     subject: emailSubject,
   };
 }
 
 function broadcastSSE(eventType: string, data: unknown) {
   try {
+    pruneExpiredSseClients();
     const rawJson = JSON.stringify(data);
     const sseDataBlock = rawJson
       .split('\n')
@@ -693,21 +787,21 @@ function broadcastSSE(eventType: string, data: unknown) {
       .join('\n');
     const payload = `event: ${eventType}\n${sseDataBlock}\n\n`;
 
-    for (const client of Array.from(sseClients)) {
+    for (const entry of Array.from(sseClients.values())) {
       try {
-        if (client.writableEnded || client.destroyed) {
-          sseClients.delete(client);
+        if (entry.res.writableEnded || entry.res.destroyed) {
+          closeSseClient(entry);
         } else {
-          client.write(payload, (err) => {
-            if (err) sseClients.delete(client);
+          entry.res.write(payload, (err) => {
+            if (err) closeSseClient(entry);
           });
         }
       } catch {
-        sseClients.delete(client);
+        closeSseClient(entry);
       }
     }
   } catch (err) {
-    console.error('broadcastSSE error:', err);
+    console.error('broadcastSSE error:', sanitizeSecretText(err instanceof Error ? err.message : String(err)));
   }
 }
 
@@ -726,11 +820,14 @@ if (process.env.GEMINI_API_KEY) {
 
 async function dispatchToMSTeamsChannel(
   webhookUrl: string,
-  item: IngestedNewsItem
+  item: IngestedNewsItem,
+  requestFn: typeof safeOutboundHttpsRequest = safeOutboundHttpsRequest
 ): Promise<TeamsDispatchReceipt> {
   if (!webhookUrl || !webhookUrl.trim()) {
     return {
       dispatched: false,
+      delivered: false,
+      status: 'NOT_CONFIGURED',
       responseDetail: 'No MS Teams Webhook URL configured in system settings.',
     };
   }
@@ -739,31 +836,35 @@ async function dispatchToMSTeamsChannel(
     const cardPayload = buildTeamsMessageCard(item);
     const bodyStr = JSON.stringify(cardPayload);
 
-    const response = await fetch(webhookUrl.trim(), {
+    const response = await requestFn(webhookUrl.trim(), {
       method: 'POST',
+      purpose: 'TEAMS_WEBHOOK',
       headers: { 'Content-Type': 'application/json' },
       body: bodyStr,
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
     });
 
-    const resText = await response.text();
     const success = response.ok || response.status === 200 || response.status === 202;
 
     return {
       dispatched: success,
+      delivered: success,
+      status: success ? 'PROVIDER_ACCEPTED' : 'REQUEST_FAILED',
       timestamp: new Date().toISOString(),
       httpStatus: response.status,
       responseDetail: success
-        ? `Delivered HTTP ${response.status} (${resText || 'OK'}) to MS Teams Channel`
-        : `Teams Webhook Error HTTP ${response.status}: ${resText.slice(0, 150)}`,
+        ? `Delivered HTTP ${response.status} to MS Teams Channel.`
+        : `Teams Webhook Error HTTP ${response.status}: ${sanitizeSecretText(response.bodyText.slice(0, 150))}`,
       payloadSize: bodyStr.length,
     };
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
     return {
       dispatched: false,
+      delivered: false,
+      status: 'REQUEST_FAILED',
       timestamp: new Date().toISOString(),
-      responseDetail: `Network error reaching MS Teams: ${msg}`,
+      responseDetail: `Teams dispatch blocked or failed: ${msg}`,
     };
   }
 }
@@ -1473,6 +1574,8 @@ async function evaluateIncomingNews(
     verificationStatus?: IngestedNewsItem['verificationStatus'];
     verifiedBy?: string[];
     telemetrySource?: IngestedNewsItem['telemetrySource'];
+    isManualEntry?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<IngestedNewsItem> {
   // 1. Deterministic heuristic evaluation + optional explicit feed overrides
@@ -1512,10 +1615,31 @@ Respond ONLY with valid JSON:
   "notamCode": "NOTAM code"
 }`;
 
-      const aiRes = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-        config: { responseMimeType: 'application/json' },
+      const geminiTimeoutMs = 12_000;
+      let geminiTimer: NodeJS.Timeout | null = null;
+      const aiRes = await new Promise<{ text?: string }>((resolve, reject) => {
+        if (options?.signal?.aborted) {
+          reject(new Error('Gemini evaluation aborted before start.'));
+          return;
+        }
+        const onAbort = () => reject(new Error('Gemini evaluation aborted by scan watchdog.'));
+        options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+        geminiTimer = setTimeout(() => {
+          reject(new Error(`Gemini evaluation timed out after ${geminiTimeoutMs}ms.`));
+        }, geminiTimeoutMs);
+
+        ai!.models
+          .generateContent({
+            model: 'gemini-2.5-flash',
+            contents: prompt,
+            config: { responseMimeType: 'application/json' },
+          })
+          .then(resolve, reject)
+          .finally(() => {
+            if (geminiTimer) clearTimeout(geminiTimer);
+            options?.signal?.removeEventListener('abort', onAbort);
+          });
       });
 
       const parsed = JSON.parse(aiRes.text || '{}');
@@ -1616,24 +1740,25 @@ Respond ONLY with valid JSON:
     isDuplicateDropped,
     status: 'ACTIVE',
     autoResolved: false,
+    isManualEntry: options?.isManualEntry ?? false,
     verificationStatus: options?.verificationStatus,
     verifiedBy: options?.verifiedBy,
     telemetrySource: options?.telemetrySource || 'ESTIMATED',
-    teamsDispatch: { dispatched: false },
-    whatsAppDispatch: { dispatched: false },
-    emailDispatch: { dispatched: false },
+    teamsDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
+    whatsAppDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
+    emailDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
   };
 
   if (!item.isFilteredOut && !item.isDuplicateDropped) {
     await autoDispatchItemChannels(item);
   } else if (item.isDuplicateDropped) {
-    item.teamsDispatch = { dispatched: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
-    item.whatsAppDispatch = { dispatched: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
-    item.emailDispatch = { dispatched: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
+    item.teamsDispatch = { dispatched: false, delivered: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
+    item.whatsAppDispatch = { dispatched: false, delivered: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
+    item.emailDispatch = { dispatched: false, delivered: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
   } else {
-    item.teamsDispatch = { dispatched: false, responseDetail: 'DROPPED: Low-level noise filtered out before MS Teams dispatch.' };
-    item.whatsAppDispatch = { dispatched: false, responseDetail: 'DROPPED: Low-level noise filtered out before WhatsApp dispatch.' };
-    item.emailDispatch = { dispatched: false, responseDetail: 'DROPPED: Low-level noise filtered out before Email dispatch.' };
+    item.teamsDispatch = { dispatched: false, delivered: false, responseDetail: 'DROPPED: Low-level noise filtered out before MS Teams dispatch.' };
+    item.whatsAppDispatch = { dispatched: false, delivered: false, responseDetail: 'DROPPED: Low-level noise filtered out before WhatsApp dispatch.' };
+    item.emailDispatch = { dispatched: false, delivered: false, responseDetail: 'DROPPED: Low-level noise filtered out before Email dispatch.' };
   }
 
   return item;
@@ -1720,7 +1845,16 @@ interface FlightAwareStats {
 const flightAwareCache = new Map<string, FlightAwareStats>();
 const FLIGHTAWARE_CACHE_TTL_MS = 120_000;
 
-async function fetchFlightAwareStats(target: 'GLOBAL' | string): Promise<FlightAwareStats | null> {
+function composeAbortSignal(timeoutMs: number, parentSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return parentSignal ? AbortSignal.any([timeoutSignal, parentSignal]) : timeoutSignal;
+}
+
+async function fetchFlightAwareStats(
+  target: 'GLOBAL' | string,
+  parentSignal?: AbortSignal
+): Promise<FlightAwareStats | null> {
+  if (parentSignal?.aborted) return null;
   const cacheKey = target.toUpperCase();
   const cached = flightAwareCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < FLIGHTAWARE_CACHE_TTL_MS) {
@@ -1739,7 +1873,7 @@ async function fetchFlightAwareStats(target: 'GLOBAL' | string): Promise<FlightA
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       },
-      signal: AbortSignal.timeout(4500),
+      signal: composeAbortSignal(4500, parentSignal),
     });
     if (!res.ok) return null;
     const html = await res.text();
@@ -1819,7 +1953,7 @@ function decodeXmlEntities(str: string): string {
     .replace(/&nbsp;/g, ' ');
 }
 
-async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
+async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFeedScanResult> {
   const polledSources = new Set<string>();
   const activeFeedKeys = new Set<string>();
   const recoverySignals: RecoverySignal[] = [];
@@ -1834,7 +1968,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const faaRes = await fetch('https://nasstatus.faa.gov/api/airport-status-information', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(7000),
+      signal: composeAbortSignal(7000, parentSignal),
     });
     if (faaRes.ok) {
       polledSources.add('FAA_NAS');
@@ -2037,7 +2171,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const hkoRes = await fetch('https://rss.weather.gov.hk/rss/WeatherWarningSummaryv2.xml', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(5000),
+      signal: composeAbortSignal(5000, parentSignal),
     });
     if (hkoRes.ok) {
       polledSources.add('HKO_WARNINGS');
@@ -2110,7 +2244,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
     try {
       const nhcRes = await fetch(nhc.url, {
         headers: { 'User-Agent': browserUA },
-        signal: AbortSignal.timeout(5000),
+        signal: composeAbortSignal(5000, parentSignal),
       });
       if (nhcRes.ok) {
         polledSources.add(nhc.keyPrefix);
@@ -2154,7 +2288,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const gdacsRes = await fetch('https://www.gdacs.org/xml/rss.xml', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(6000),
+      signal: composeAbortSignal(6000, parentSignal),
     });
     if (gdacsRes.ok) {
       polledSources.add('GDACS');
@@ -2213,7 +2347,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const usgsRes = await fetch('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(6000),
+      signal: composeAbortSignal(6000, parentSignal),
     });
     if (usgsRes.ok) {
       polledSources.add('USGS');
@@ -2293,7 +2427,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
         'User-Agent': apiUA,
         Accept: 'application/geo+json',
       },
-      signal: AbortSignal.timeout(6000),
+      signal: composeAbortSignal(6000, parentSignal),
     });
     if (nwsRes.ok) {
       polledSources.add('NWS_HUBS');
@@ -2394,7 +2528,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const jmaRes = await fetch('https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(5000),
+      signal: composeAbortSignal(5000, parentSignal),
     });
     if (jmaRes.ok) {
       polledSources.add('JMA_EQVOL');
@@ -2441,7 +2575,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const deltaRes = await fetch('https://news.delta.com/tags/weather-waiver', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(6000),
+      signal: composeAbortSignal(6000, parentSignal),
     });
     if (deltaRes.ok) {
       polledSources.add('DELTA_WAIVER');
@@ -2488,7 +2622,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const smRes = await fetch('https://volcano.si.edu/news/WeeklyVolcanoRSS.xml', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(4500),
+      signal: composeAbortSignal(4500, parentSignal),
     });
     if (smRes.ok) {
       polledSources.add('VOLCANO_SMITHSONIAN');
@@ -2507,7 +2641,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const isigRes = await fetch('https://aviationweather.gov/api/data/isigmet?format=json', {
       headers: { 'User-Agent': apiUA },
-      signal: AbortSignal.timeout(5500),
+      signal: composeAbortSignal(5500, parentSignal),
     });
     if (isigRes.ok) {
       polledSources.add('ISIGMET_VAAC');
@@ -2608,7 +2742,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
   try {
     const iataRes = await fetch('https://www.iata.org/en/pressroom/', {
       headers: { 'User-Agent': browserUA },
-      signal: AbortSignal.timeout(4500),
+      signal: composeAbortSignal(4500, parentSignal),
     });
     if (iataRes.ok) {
       polledSources.add('IATA_ALERTS');
@@ -2702,7 +2836,7 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
       try {
         const res = await fetch(nw.url, {
           headers: { 'User-Agent': browserUA },
-          signal: AbortSignal.timeout(6000),
+          signal: composeAbortSignal(6000, parentSignal),
         });
         if (!res.ok) return;
         polledSources.add(nw.feedPrefix);
@@ -3124,23 +3258,24 @@ async function pollLiveAviationFeeds(): Promise<LiveFeedScanResult> {
 // Tracked background polling, FlightAware Telemetry Cross-Verification, & Auto-Disappear on Normalization
 let isPollingInProgress = false;
 
-async function processLiveFeedScan(): Promise<{
+async function processLiveFeedScan(signal?: AbortSignal): Promise<{
   newlyAdded: IngestedNewsItem[];
   updatedCount: number;
   autoResolvedCount: number;
   scannedSources: string[];
 }> {
-  const scan = await pollLiveAviationFeeds();
+  const scan = await pollLiveAviationFeeds(signal);
   const newlyAdded: IngestedNewsItem[] = [];
   let updatedCount = 0;
   let autoResolvedCount = 0;
 
   // Fetch global/US FlightAware snapshot once per scan if any candidate needs it
   const hasAnyCandidates = scan.candidates.length > 0;
-  const globalFa = hasAnyCandidates ? await fetchFlightAwareStats('GLOBAL') : null;
+  const globalFa = hasAnyCandidates ? await fetchFlightAwareStats('GLOBAL', signal) : null;
 
   // Step 1: Cross-Verify + Enrich with Live FlightAware Numbers + Ingest/Update
   for (const candidate of scan.candidates) {
+    if (signal?.aborted) break;
     const baseEval = evaluateWithHeuristics(candidate.headline, candidate.summary, candidate.sourceCategory);
     const mergedOverride: Partial<NewsEvaluationResult> = {
       ...baseEval,
@@ -3182,7 +3317,7 @@ async function processLiveFeedScan(): Promise<{
       let sumCancels = 0;
       let faHits = 0;
       const targetHubs = airports.slice(0, 3);
-      const faResults = await Promise.all(targetHubs.map((ap) => fetchFlightAwareStats(ap)));
+      const faResults = await Promise.all(targetHubs.map((ap) => fetchFlightAwareStats(ap, signal)));
       for (const fa of faResults) {
         if (fa && (fa.delayed > 0 || fa.cancelled > 0)) {
           sumDelays += fa.delayed;
@@ -3226,6 +3361,7 @@ async function processLiveFeedScan(): Promise<{
         verificationStatus,
         verifiedBy: Array.from(verifiedSet),
         telemetrySource,
+        signal,
       }
     );
 
@@ -3397,367 +3533,975 @@ async function processLiveFeedScan(): Promise<{
   };
 }
 
-setInterval(async () => {
-  if (!daemonConfig.systemArmed) return;
-  if (isPollingInProgress) return;
-
-  isPollingInProgress = true;
-  try {
-    await processLiveFeedScan();
-  } catch (err: unknown) {
-    logErrorOnce('DAEMON_POLL_LOOP_ERR', `Daemon live feed loop notice: ${err instanceof Error ? err.message : String(err)}`);
-  } finally {
-    isPollingInProgress = false;
-  }
-}, daemonConfig.pollingIntervalSeconds * 1000);
-
-// SSE Stream
-app.get('/api/stream', (req: Request, res: Response) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  sseClients.add(res);
-
-  try {
-    const rawJson = JSON.stringify({
-      newsItems,
-      config: daemonConfig,
-      stats: calculateDaemonStats(),
-    });
-    const sseDataBlock = rawJson
-      .split('\n')
-      .map((line) => `data: ${line}`)
-      .join('\n');
-    res.write(`event: INIT\n${sseDataBlock}\n\n`);
-  } catch {
-    sseClients.delete(res);
-  }
-
-  const heartbeat = setInterval(() => {
-    try {
-      if (res.writableEnded || res.destroyed) {
-        clearInterval(heartbeat);
-        sseClients.delete(res);
-      } else {
-        res.write(': heartbeat\n\n', (err) => {
-          if (err) {
-            clearInterval(heartbeat);
-            sseClients.delete(res);
-          }
-        });
-      }
-    } catch {
-      clearInterval(heartbeat);
-      sseClients.delete(res);
-    }
-  }, 20000);
-
-  const cleanup = () => {
-    clearInterval(heartbeat);
-    sseClients.delete(res);
+function buildSampleTestItem(): IngestedNewsItem {
+  const now = new Date().toISOString();
+  return {
+    id: 'TEST-SAMPLE-ITEM',
+    headline: '[TEST] SkyAlert Connectivity Diagnostic Alert (Synthetic)',
+    summary: 'Synthetic non-incident verification message generated for channel connectivity testing.',
+    source: 'SkyAlert Channel Diagnostic',
+    sourceCategory: 'INFRASTRUCTURE',
+    publishedAt: now,
+    ingestedAt: now,
+    incidentFingerprint: 'TEST_CONNECTIVITY_CHECK',
+    severity: 'MEDIUM',
+    hasSeverityChanged: true,
+    isDuplicateDropped: false,
+    evaluated: true,
+    priorityScore: 55,
+    isFilteredOut: false,
+    filterReason: 'Diagnostic channel verification test item.',
+    estimatedDelayedFlights: 0,
+    estimatedCancelledFlights: 0,
+    avgDelayMinutes: 0,
+    impactedAirports: ['JFK'],
+    impactedFIRs: ['Diagnostic Check'],
+    primaryCorridors: ['Connectivity Verification'],
+    recommendedAction: 'No action required — connectivity diagnostic test.',
+    notamCode: 'TEST-DIAG-01',
+    status: 'ACTIVE',
+    verificationStatus: 'MANUAL_UNVERIFIED',
+    telemetrySource: 'MANUAL_UNVERIFIED',
+    teamsDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
+    whatsAppDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
+    emailDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
   };
+}
 
-  req.on('close', cleanup);
-  req.on('end', cleanup);
-  req.on('error', cleanup);
-  res.on('error', cleanup);
-});
+export interface PollScanSummary {
+  newlyAdded: IngestedNewsItem[];
+  updatedCount: number;
+  autoResolvedCount: number;
+  scannedSources: string[];
+}
 
-app.get('/api/system', (_req: Request, res: Response) => {
-  res.json({
-    newsItems,
-    config: daemonConfig,
-    stats: calculateDaemonStats(),
-  });
-});
-
-app.post('/api/system/config', (req: Request, res: Response) => {
-  daemonConfig = { ...daemonConfig, ...req.body };
-  persistDaemonConfig(daemonConfig);
-  broadcastSSE('CONFIG_UPDATED', { config: daemonConfig, stats: calculateDaemonStats() });
-  res.json({ success: true, config: daemonConfig, stats: calculateDaemonStats() });
-});
-
-// Send Welcome & Live Status card to Teams Webhook
-app.post('/api/system/test-teams-welcome', async (req: Request, res: Response) => {
-  const { webhookUrl } = req.body;
-  const targetUrl = webhookUrl || daemonConfig.msTeamsWebhookUrl;
-
-  if (!targetUrl || !targetUrl.trim()) {
-    res.status(400).json({ error: 'Please provide a valid MS Teams Webhook URL' });
-    return;
+export class PollTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Live feed scan exceeded watchdog timeout (${timeoutMs}ms).`);
+    this.name = 'PollTimeoutError';
   }
+}
 
-  try {
-    const welcomeCard = {
-      '@type': 'MessageCard',
-      '@context': 'http://schema.org/extensions',
-      themeColor: '0078D4',
-      summary: '✅ SkyAlert Connected to MS Teams Channel',
-      sections: [
-        {
-          activityTitle: '✅ SkyAlert Flight Disruption Engine: Channel Connected',
-          activitySubtitle: `Verified at ${new Date().toUTCString()} • Real-Time Broadcast Armed`,
-          text: 'This Microsoft Teams channel is now linked to the automated flight disruption wire scanner. When global disasters, volcanic ash plumes, or major ground stops cause flight delays, emergency alerts will be posted here in real-time.',
-          facts: [
-            { name: 'Channel Integration', value: 'Active & Verified' },
-            { name: 'Filter Rule', value: 'Medium & High/Critical Only' },
-            { name: 'Noise Filter', value: 'Low-level noise strictly suppressed' },
-            { name: 'Delivery Mode', value: 'Instant Webhook Push' },
-          ],
-          markdown: true,
-        },
-      ],
-    };
+export interface CreateAppOptions {
+  nodeEnv?: string;
+  appUrl?: string;
+  trustProxy?: TrustProxyConfig;
+  adminPasscode?: string;
+  operatorPasscode?: string;
+  viewerPasscode?: string;
+  sessionSecret?: string;
+  sessionTtlMs?: number;
+  enableAutoPolling?: boolean;
+  resetStateOnCreate?: boolean;
+  skipDiskConfig?: boolean;
+  authRateLimitMax?: number;
+  pollRateLimitMax?: number;
+  dispatchRateLimitMax?: number;
+  pollTimeoutMs?: number;
+  pollExecutor?: (signal: AbortSignal) => Promise<PollScanSummary>;
+  outboundRequestFn?: typeof safeOutboundHttpsRequest;
+}
 
-    const response = await fetch(targetUrl.trim(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(welcomeCard),
-      signal: AbortSignal.timeout(8000),
-    });
-
-    const resText = await response.text();
-    const success = response.ok || response.status === 200 || response.status === 202;
-
-    if (success) {
-      daemonConfig.msTeamsWebhookUrl = targetUrl.trim();
-      persistDaemonConfig(daemonConfig);
-      broadcastSSE('CONFIG_UPDATED', { config: daemonConfig, stats: calculateDaemonStats() });
+export function createApp(options: CreateAppOptions = {}) {
+  if (options.resetStateOnCreate) {
+    newsItems = [];
+    autoClearedNormalCount = 0;
+    clearedIncidentHistory.clear();
+    trackedIncidents.clear();
+    reportedErrorMessages.clear();
+    flightAwareCache.clear();
+    for (const entry of Array.from(sseClients.values())) {
+      closeSseClient(entry);
     }
-
-    res.json({
-      success,
-      status: response.status,
-      detail: success
-        ? `HTTP ${response.status}: Welcome alert posted successfully into your MS Teams channel!`
-        : `HTTP ${response.status}: ${resText.slice(0, 150)}`,
-      webhookUrl: targetUrl.trim(),
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ success: false, detail: `Connection error: ${msg}` });
-  }
-});
-
-app.post('/api/system/test-teams', async (req: Request, res: Response) => {
-  const { webhookUrl, itemId } = req.body;
-  const targetUrl = webhookUrl || daemonConfig.msTeamsWebhookUrl;
-
-  const targetItem = newsItems.find((i) => i.id === itemId) || newsItems[0];
-  const receipt = await dispatchToMSTeamsChannel(targetUrl, targetItem);
-
-  if (targetItem) {
-    targetItem.teamsDispatch = receipt;
-    broadcastSSE('ITEM_UPDATED', { item: targetItem, stats: calculateDaemonStats() });
+    sseClients.clear();
+    isPollingInProgress = false;
+    daemonConfig = loadSavedConfig(options.skipDiskConfig);
+  } else if (options.skipDiskConfig) {
+    daemonConfig = loadSavedConfig(true);
   }
 
-  res.json({ receipt, stats: calculateDaemonStats() });
-});
+  const envName = (options.nodeEnv ?? process.env.NODE_ENV ?? 'development').trim().toLowerCase();
+  const isProduction = envName === 'production';
+  const trustProxySetting = parseTrustProxySetting(options.trustProxy ?? process.env.SKYALERT_TRUST_PROXY);
+  const trustProxyEnabled = trustProxySetting !== false;
 
-app.post('/api/system/ingest', async (req: Request, res: Response) => {
-  const { headline, summary, source, category } = req.body;
+  const authManager = new SkyAlertAuthManager({
+    nodeEnv: envName,
+    appUrl: options.appUrl,
+    sessionSecret: options.sessionSecret,
+    adminPasscode: options.adminPasscode,
+    operatorPasscode: options.operatorPasscode,
+    viewerPasscode: options.viewerPasscode,
+    sessionTtlMs: options.sessionTtlMs,
+  });
+  activeAuthManager = authManager;
 
-  if (!headline || !headline.trim()) {
-    res.status(400).json({ error: 'Headline is required' });
-    return;
-  }
+  const validateOriginAndCsrf = createOriginAndCsrfValidator({
+    isProduction,
+    trustProxyEnabled,
+    appUrl: options.appUrl,
+  });
 
-  try {
-    const newItem = await evaluateIncomingNews(
-      headline.trim(),
-      summary || headline,
-      source || 'Reuters Aviation Wire',
-      category || 'NEWS_WIRE'
+  const app = express();
+  app.set('trust proxy', trustProxySetting);
+
+  // Security headers compatible with AI Studio iframe embedding
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginEmbedderPolicy: false,
+      xFrameOptions: false,
+    })
+  );
+
+  app.use(express.json({ limit: '256kb' }));
+
+  const pollExecutor = options.pollExecutor ?? processLiveFeedScan;
+  const pollTimeoutMs = Math.max(50, options.pollTimeoutMs ?? 45_000);
+  const outboundRequest = options.outboundRequestFn ?? safeOutboundHttpsRequest;
+
+  async function runPollWithLock(): Promise<
+    { busy: true } | { busy: false; result: PollScanSummary }
+  > {
+    if (isPollingInProgress) {
+      return { busy: true };
+    }
+    isPollingInProgress = true;
+
+    const ac = new AbortController();
+    let watchdog: NodeJS.Timeout | null = null;
+    let timedOut = false;
+
+    const execPromise = Promise.resolve().then(() => pollExecutor(ac.signal));
+
+    // Lock stays held until the underlying pollExecutor actually settles,
+    // even if watchdog aborts waiting, preventing overlapping un-cancellable work.
+    execPromise.then(
+      () => {
+        isPollingInProgress = false;
+      },
+      () => {
+        isPollingInProgress = false;
+      }
     );
 
-    newsItems.unshift(newItem);
-    broadcastSSE('NEW_ITEM', { item: newItem, stats: calculateDaemonStats() });
-
-    res.json({ success: true, item: newItem, stats: calculateDaemonStats() });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: msg });
-  }
-});
-
-app.post('/api/system/trigger-poll', async (_req: Request, res: Response) => {
-  try {
-    const result = await processLiveFeedScan();
-    res.json({
-      success: true,
-      newItemsCount: result.newlyAdded.length,
-      autoResolvedCount: result.autoResolvedCount,
-      item: result.newlyAdded[0] || newsItems[0] || null,
-      stats: calculateDaemonStats(),
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      watchdog = setTimeout(() => {
+        timedOut = true;
+        ac.abort(new PollTimeoutError(pollTimeoutMs));
+        reject(new PollTimeoutError(pollTimeoutMs));
+      }, pollTimeoutMs);
     });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: msg });
-  }
-});
 
-app.post('/api/system/fetch-live-feeds', async (_req: Request, res: Response) => {
-  try {
-    const result = await processLiveFeedScan();
-    res.json({
-      success: true,
-      newItemsCount: result.newlyAdded.length,
-      updatedCount: result.updatedCount,
-      autoResolvedCount: result.autoResolvedCount,
-      scannedSources: result.scannedSources,
-      items: result.newlyAdded,
-      stats: calculateDaemonStats(),
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: msg });
-  }
-});
-
-app.post('/api/system/dispatch-teams', async (req: Request, res: Response) => {
-  const { itemId } = req.body;
-  const itemIndex = newsItems.findIndex((i) => i.id === itemId);
-
-  if (itemIndex === -1) {
-    res.status(404).json({ error: 'News item not found' });
-    return;
-  }
-
-  const item = newsItems[itemIndex];
-  const receipt = await dispatchToMSTeamsChannel(daemonConfig.msTeamsWebhookUrl, item);
-  item.teamsDispatch = receipt;
-
-  newsItems[itemIndex] = { ...item };
-  broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
-
-  res.json({ success: true, item, receipt, stats: calculateDaemonStats() });
-});
-
-app.post('/api/system/test-whatsapp', async (req: Request, res: Response) => {
-  const { phone, apiKey, webhookUrl, method, itemId } = req.body;
-  const targetItem = newsItems.find((i) => i.id === itemId) || newsItems[0];
-
-  const testConfig: SystemDaemonConfig = {
-    ...daemonConfig,
-    whatsAppMethod: method || daemonConfig.whatsAppMethod,
-    whatsAppPhone: phone || daemonConfig.whatsAppPhone,
-    whatsAppCallMeBotApiKey: apiKey || daemonConfig.whatsAppCallMeBotApiKey,
-    whatsAppCustomWebhookUrl: webhookUrl || daemonConfig.whatsAppCustomWebhookUrl,
-  };
-
-  const receipt = await dispatchToWhatsAppChannel(testConfig, targetItem);
-  if (targetItem) {
-    targetItem.whatsAppDispatch = receipt;
-    broadcastSSE('ITEM_UPDATED', { item: targetItem, stats: calculateDaemonStats() });
-  }
-
-  res.json({ receipt, stats: calculateDaemonStats() });
-});
-
-app.post('/api/system/dispatch-whatsapp', async (req: Request, res: Response) => {
-  const { itemId } = req.body;
-  const itemIndex = newsItems.findIndex((i) => i.id === itemId);
-
-  if (itemIndex === -1) {
-    res.status(404).json({ error: 'News item not found' });
-    return;
-  }
-
-  const item = newsItems[itemIndex];
-  const receipt = await dispatchToWhatsAppChannel(daemonConfig, item);
-  item.whatsAppDispatch = receipt;
-
-  newsItems[itemIndex] = { ...item };
-  broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
-
-  res.json({ success: true, item, receipt, stats: calculateDaemonStats() });
-});
-
-app.post('/api/system/test-email', async (req: Request, res: Response) => {
-  const { emailRecipients, emailSender, emailSmtpHost, itemId } = req.body;
-  const targetItem = newsItems.find((i) => i.id === itemId) || newsItems[0];
-
-  const testConfig: SystemDaemonConfig = {
-    ...daemonConfig,
-    emailRecipients: emailRecipients || daemonConfig.emailRecipients,
-    emailSender: emailSender || daemonConfig.emailSender,
-    emailSmtpHost: emailSmtpHost || daemonConfig.emailSmtpHost,
-  };
-
-  const receipt = await dispatchToEmailChannel(testConfig, targetItem);
-  if (targetItem) {
-    targetItem.emailDispatch = receipt;
-    broadcastSSE('ITEM_UPDATED', { item: targetItem, stats: calculateDaemonStats() });
-  }
-
-  res.json({ receipt, stats: calculateDaemonStats() });
-});
-
-app.post('/api/system/dispatch-email', async (req: Request, res: Response) => {
-  const { itemId } = req.body;
-  const itemIndex = newsItems.findIndex((i) => i.id === itemId);
-
-  if (itemIndex === -1) {
-    res.status(404).json({ error: 'News item not found' });
-    return;
-  }
-
-  const item = newsItems[itemIndex];
-  const receipt = await dispatchToEmailChannel(daemonConfig, item);
-  item.emailDispatch = receipt;
-
-  newsItems[itemIndex] = { ...item };
-  broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
-
-  res.json({ success: true, item, receipt, stats: calculateDaemonStats() });
-});
-
-app.post('/api/system/resolve-item', (req: Request, res: Response) => {
-  const { itemId, resolutionNote } = req.body;
-  const itemIndex = newsItems.findIndex((i) => i.id === itemId);
-
-  if (itemIndex === -1) {
-    res.status(404).json({ error: 'Item not found' });
-    return;
-  }
-
-  const item = newsItems[itemIndex];
-  item.status = 'RESOLVED';
-  item.resolvedAt = new Date().toISOString();
-  item.resolutionNote = resolutionNote || 'Runway surface inspection complete and emergency hold lifted. Normal flight operations restored.';
-  item.hasSeverityChanged = false;
-
-  // Tracked incident marked as resolved so future duplicate alerts go silent
-  if (item.incidentFingerprint) {
-    const tracked = trackedIncidents.get(item.incidentFingerprint);
-    if (tracked) {
-      tracked.lastSeverity = 'LOW';
+    try {
+      const result = await Promise.race([execPromise, timeoutPromise]);
+      return { busy: false, result };
+    } catch (err) {
+      if (timedOut) {
+        // Suppress unhandled rejection on background execPromise when watchdog resolves first
+        execPromise.catch(() => undefined);
+      }
+      throw err;
+    } finally {
+      if (watchdog) clearTimeout(watchdog);
     }
   }
 
-  newsItems[itemIndex] = { ...item };
-  broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
+  let pollTimer: NodeJS.Timeout | null = null;
+  const restartPollTimer = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (options.enableAutoPolling === false) return;
+    pollTimer = setInterval(async () => {
+      if (!daemonConfig.systemArmed) return;
+      try {
+        await runPollWithLock();
+      } catch (err: unknown) {
+        logErrorOnce('DAEMON_POLL_LOOP_ERR', `Daemon live feed loop notice: ${sanitizeSecretText(err instanceof Error ? err.message : String(err))}`);
+      }
+    }, Math.max(10, daemonConfig.pollingIntervalSeconds) * 1000);
+  };
 
-  res.json({ success: true, item, stats: calculateDaemonStats() });
-});
+  restartPollTimer();
 
-app.post('/api/system/reset', async (_req: Request, res: Response) => {
-  newsItems = [];
-  autoClearedNormalCount = 0;
-  clearedIncidentHistory.clear();
-  trackedIncidents.clear();
-  reportedErrorMessages.clear();
-  flightAwareCache.clear();
-  broadcastSSE('RESET', { newsItems, stats: calculateDaemonStats() });
-  // Immediately re-ingest validated live feeds after reset
-  processLiveFeedScan().catch((err) => console.warn('[SkyAlert] Post-reset live scan notice:', err));
-  res.json({ success: true, count: newsItems.length });
-});
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: options.authRateLimitMax ?? 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json({ error: 'Too many authentication attempts. Please retry later.' });
+    },
+  });
+
+  const pollLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: options.pollRateLimitMax ?? 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json({ error: 'Poll rate limit exceeded. Please wait before triggering another scan.' });
+    },
+  });
+
+  const dispatchLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: options.dispatchRateLimitMax ?? 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json({ error: 'Control-plane action rate limit exceeded.' });
+    },
+  });
+
+  // --------------------------------------------------------------------------
+  // PUBLIC HEALTH & AUTH ROUTES
+  // --------------------------------------------------------------------------
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      status: 'ok',
+      service: 'skyalert',
+      uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
+    });
+  });
+
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    res.json({
+      bootstrapRequired: authManager.isBootstrapRequired(),
+      authConfigured: authManager.hasAdminAccount(),
+      productionMode: authManager.isProductionMode(),
+    });
+  });
+
+  app.post('/api/auth/bootstrap', validateOriginAndCsrf, authLimiter, (req: Request, res: Response) => {
+    if (authManager.isProductionMode()) {
+      res.status(403).json({ error: 'Public administrator bootstrap is disabled in production mode.' });
+      return;
+    }
+
+    const parsed = AuthBootstrapSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Validation failed', details: parsed.error.issues.map((i) => i.message) });
+      return;
+    }
+
+    const result = authManager.bootstrapAdmin(parsed.data.passcode, parsed.data.username || 'admin');
+    if (!result.ok) {
+      res.status(403).json({ error: result.error });
+      return;
+    }
+
+    const session = authManager.issueSession(parsed.data.username || 'admin', 'ADMIN');
+    res.json({
+      token: session.token,
+      user: {
+        username: session.username,
+        role: session.role,
+        expiresAt: session.expiresAt,
+      },
+    });
+  });
+
+  app.post('/api/auth/login', validateOriginAndCsrf, authLimiter, (req: Request, res: Response) => {
+    if (authManager.isBootstrapRequired()) {
+      res.status(403).json({ error: 'Initial administrator setup is required before signing in.' });
+      return;
+    }
+
+    const parsed = AuthLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Validation failed', details: parsed.error.issues.map((i) => i.message) });
+      return;
+    }
+
+    const session = authManager.authenticate(parsed.data.passcode, parsed.data.username);
+    if (!session) {
+      res.status(401).json({ error: 'Invalid credentials.' });
+      return;
+    }
+
+    res.json({
+      token: session.token,
+      user: {
+        username: session.username,
+        role: session.role,
+        expiresAt: session.expiresAt,
+      },
+    });
+  });
+
+  app.post('/api/auth/logout', validateOriginAndCsrf, authManager.requireAuth, (req: Request, res: Response) => {
+    if (req.user?.jti) {
+      authManager.revokeSession(req.user.jti);
+      closeSseSessionsForJti(req.user.jti);
+    }
+    res.json({ success: true });
+  });
+
+  app.post(
+    '/api/auth/roles',
+    validateOriginAndCsrf,
+    authLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    (req: Request, res: Response) => {
+      const parsed = AuthRoleCreateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Validation failed', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      try {
+        authManager.provisionRoleAccount(parsed.data.username, parsed.data.role, parsed.data.passcode);
+        res.json({ success: true, username: parsed.data.username, role: parsed.data.role });
+      } catch (err: unknown) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to provision role account.' });
+      }
+    }
+  );
+
+  // --------------------------------------------------------------------------
+  // PROTECTED SYSTEM CONTROL PLANE & SSE STREAM
+  // --------------------------------------------------------------------------
+
+  app.get('/api/stream', authManager.requireAuth, authManager.requireRole('VIEWER'), (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const jti = req.user!.jti;
+    const parsedExp = Date.parse(req.user!.expiresAt);
+    const expiresAtMs = Number.isNaN(parsedExp) ? Date.now() + 8 * 60 * 60 * 1000 : parsedExp;
+
+    let heartbeat: NodeJS.Timeout | null = null;
+    const cleanup = () => {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      sseClients.delete(res);
+      req.off('close', cleanup);
+      req.off('end', cleanup);
+      req.off('error', cleanup);
+      res.off('close', cleanup);
+      res.off('error', cleanup);
+    };
+
+    const entry: SseClientEntry = {
+      res,
+      jti,
+      expiresAtMs,
+      cleanup,
+    };
+
+    sseClients.set(res, entry);
+
+    heartbeat = setInterval(() => {
+      try {
+        if (
+          Date.now() >= entry.expiresAtMs ||
+          !authManager.isSessionActive(entry.jti) ||
+          res.writableEnded ||
+          res.destroyed
+        ) {
+          closeSseClient(entry);
+          return;
+        }
+        res.write(': heartbeat\n\n', (err) => {
+          if (err) {
+            closeSseClient(entry);
+          }
+        });
+      } catch {
+        closeSseClient(entry);
+      }
+    }, 20000);
+
+    req.on('close', cleanup);
+    req.on('end', cleanup);
+    req.on('error', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+
+    try {
+      const rawJson = JSON.stringify({
+        newsItems,
+        config: redactDaemonConfig(daemonConfig),
+        stats: calculateDaemonStats(),
+      });
+      const sseDataBlock = rawJson
+        .split('\n')
+        .map((line) => `data: ${line}`)
+        .join('\n');
+      res.write(`event: INIT\n${sseDataBlock}\n\n`);
+    } catch {
+      closeSseClient(entry);
+    }
+  });
+
+  app.get('/api/system', authManager.requireAuth, authManager.requireRole('VIEWER'), (_req: Request, res: Response) => {
+    res.json({
+      newsItems,
+      config: redactDaemonConfig(daemonConfig),
+      stats: calculateDaemonStats(),
+    });
+  });
+
+  app.post(
+    '/api/system/config',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response) => {
+      const parsed = ConfigUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid configuration update payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const data = parsed.data;
+      // Validate URL fields before accepting into config
+      if (data.msTeamsWebhookUrl !== undefined && data.msTeamsWebhookUrl.trim() !== '') {
+        const check = await validateOutboundUrl(data.msTeamsWebhookUrl.trim(), 'TEAMS_WEBHOOK');
+        if (!check.allowed) {
+          res.status(400).json({ error: check.reason || 'Invalid MS Teams webhook URL' });
+          return;
+        }
+      }
+      if (data.openWaServerUrl !== undefined && data.openWaServerUrl.trim() !== '') {
+        const check = await validateOutboundUrl(data.openWaServerUrl.trim(), 'OPENWA');
+        if (!check.allowed) {
+          res.status(400).json({ error: check.reason || 'Invalid OpenWA server URL' });
+          return;
+        }
+      }
+      if (data.whatsAppCustomWebhookUrl !== undefined && data.whatsAppCustomWebhookUrl.trim() !== '') {
+        const check = await validateOutboundUrl(data.whatsAppCustomWebhookUrl.trim(), 'WHATSAPP_WEBHOOK');
+        if (!check.allowed) {
+          res.status(400).json({ error: check.reason || 'Invalid WhatsApp webhook URL' });
+          return;
+        }
+      }
+
+      const prevInterval = daemonConfig.pollingIntervalSeconds;
+
+      // Apply non-secret whitelisted fields explicitly
+      if (data.teamsEnabled !== undefined) daemonConfig.teamsEnabled = data.teamsEnabled;
+      if (data.autoDispatchTeams !== undefined) daemonConfig.autoDispatchTeams = data.autoDispatchTeams;
+      if (data.whatsAppEnabled !== undefined) daemonConfig.whatsAppEnabled = data.whatsAppEnabled;
+      if (data.whatsAppMethod !== undefined) daemonConfig.whatsAppMethod = data.whatsAppMethod;
+      if (data.openWaSessionId !== undefined) daemonConfig.openWaSessionId = data.openWaSessionId;
+      if (data.openWaChatId !== undefined) daemonConfig.openWaChatId = data.openWaChatId;
+      if (data.autoDispatchWhatsApp !== undefined) daemonConfig.autoDispatchWhatsApp = data.autoDispatchWhatsApp;
+      if (data.emailEnabled !== undefined) daemonConfig.emailEnabled = data.emailEnabled;
+      if (data.autoDispatchEmail !== undefined) daemonConfig.autoDispatchEmail = data.autoDispatchEmail;
+      if (data.systemArmed !== undefined) daemonConfig.systemArmed = data.systemArmed;
+      if (data.pollingIntervalSeconds !== undefined) daemonConfig.pollingIntervalSeconds = data.pollingIntervalSeconds;
+      if (data.minSeverity !== undefined) daemonConfig.minSeverity = data.minSeverity;
+      if (data.minFlightImpact !== undefined) daemonConfig.minFlightImpact = data.minFlightImpact;
+      if (data.soundAlertEnabled !== undefined) daemonConfig.soundAlertEnabled = data.soundAlertEnabled;
+      if (data.dedupEnabled !== undefined) daemonConfig.dedupEnabled = data.dedupEnabled;
+
+      // Apply secrets only when a new non-empty value is explicitly supplied
+      for (const secretKey of SECRET_CONFIG_KEYS) {
+        const incomingVal = data[secretKey];
+        if (typeof incomingVal === 'string' && incomingVal.trim().length > 0) {
+          daemonConfig[secretKey] = incomingVal.trim();
+        }
+      }
+
+      // Allow explicit clearing of secrets
+      if (data.clearSecrets) {
+        for (const keyToClear of data.clearSecrets) {
+          daemonConfig[keyToClear] = '';
+        }
+      }
+
+      persistDaemonConfig(daemonConfig);
+      if (daemonConfig.pollingIntervalSeconds !== prevInterval) {
+        restartPollTimer();
+      }
+
+      const redacted = redactDaemonConfig(daemonConfig);
+      broadcastSSE('CONFIG_UPDATED', { config: redacted, stats: calculateDaemonStats() });
+      res.json({ success: true, config: redacted, stats: calculateDaemonStats() });
+    }
+  );
+
+  // Send Welcome & Live Status card to Teams Webhook
+  app.post(
+    '/api/system/test-teams-welcome',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response) => {
+      const parsed = TestTeamsWelcomeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const targetUrl = (parsed.data.webhookUrl || daemonConfig.msTeamsWebhookUrl || '').trim();
+      if (!targetUrl) {
+        res.status(400).json({ error: 'Please provide a valid MS Teams Webhook URL' });
+        return;
+      }
+
+      const validation = await validateOutboundUrl(targetUrl, 'TEAMS_WEBHOOK');
+      if (!validation.allowed) {
+        res.status(400).json({ success: false, error: validation.reason, detail: validation.reason });
+        return;
+      }
+
+      try {
+        const welcomeCard = {
+          '@type': 'MessageCard',
+          '@context': 'http://schema.org/extensions',
+          themeColor: '0078D4',
+          summary: '✅ SkyAlert Connected to MS Teams Channel',
+          sections: [
+            {
+              activityTitle: '✅ SkyAlert Flight Disruption Engine: Channel Connected',
+              activitySubtitle: `Verified at ${new Date().toUTCString()} • Real-Time Broadcast Armed`,
+              text: 'This Microsoft Teams channel is now linked to the automated flight disruption wire scanner. When global disasters, volcanic ash plumes, or major ground stops cause flight delays, emergency alerts will be posted here in real-time.',
+              facts: [
+                { name: 'Channel Integration', value: 'Active & Verified' },
+                { name: 'Filter Rule', value: 'Medium & High/Critical Only' },
+                { name: 'Noise Filter', value: 'Low-level noise strictly suppressed' },
+                { name: 'Delivery Mode', value: 'Instant Webhook Push' },
+              ],
+              markdown: true,
+            },
+          ],
+        };
+
+        const response = await outboundRequest(targetUrl, {
+          method: 'POST',
+          purpose: 'TEAMS_WEBHOOK',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(welcomeCard),
+          timeoutMs: 8000,
+        });
+
+        const success = response.ok || response.status === 200 || response.status === 202;
+
+        res.json({
+          success,
+          status: response.status,
+          detail: success
+            ? `HTTP ${response.status}: Welcome alert posted successfully into your MS Teams channel!`
+            : `HTTP ${response.status}: ${sanitizeSecretText(response.bodyText.slice(0, 150))}`,
+          webhookMasked: maskSecret(targetUrl).masked,
+        });
+      } catch (err: unknown) {
+        const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
+        res.status(502).json({ success: false, detail: `Teams connection error: ${msg}` });
+      }
+    }
+  );
+
+  app.post(
+    '/api/system/test-teams',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response) => {
+      const parsed = TestTeamsSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const targetUrl = (parsed.data.webhookUrl || daemonConfig.msTeamsWebhookUrl || '').trim();
+      if (!targetUrl) {
+        res.status(400).json({ error: 'No MS Teams Webhook URL configured.' });
+        return;
+      }
+
+      const validation = await validateOutboundUrl(targetUrl, 'TEAMS_WEBHOOK');
+      if (!validation.allowed) {
+        res.status(400).json({ error: validation.reason });
+        return;
+      }
+
+      // Strictly use dedicated synthetic [TEST] item; never touch live incidents or receipts
+      const targetItem = buildSampleTestItem();
+      const receipt = await dispatchToMSTeamsChannel(targetUrl, targetItem, outboundRequest);
+
+      res.json({ receipt, stats: calculateDaemonStats() });
+    }
+  );
+
+  app.post(
+    '/api/system/ingest',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const parsed = ManualIngestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid manual ingest payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      try {
+        const cleanSourceBase = (parsed.data.source || 'Operator Wire Entry').replace(/\s*\[Manual Entry\]$/i, '').trim();
+        const manualSourceLabel = `${cleanSourceBase} [Manual Entry]`;
+
+        const newItem = await evaluateIncomingNews(
+          parsed.data.headline,
+          parsed.data.summary || parsed.data.headline,
+          manualSourceLabel,
+          parsed.data.category || 'NEWS_WIRE',
+          {
+            sourceFeedKey: `MANUAL:${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`,
+            verificationStatus: 'MANUAL_UNVERIFIED',
+            verifiedBy: [`Manual Operator Entry (${req.user?.username || 'operator'}) — Unverified`],
+            telemetrySource: 'MANUAL_UNVERIFIED',
+            isManualEntry: true,
+          }
+        );
+
+        newsItems.unshift(newItem);
+        broadcastSSE('NEW_ITEM', { item: newItem, stats: calculateDaemonStats() });
+
+        res.json({ success: true, item: newItem, stats: calculateDaemonStats() });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/system/trigger-poll',
+    validateOriginAndCsrf,
+    pollLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const outcome = await runPollWithLock();
+        if (outcome.busy) {
+          res.status(409).json({ error: 'A live feed poll is already in progress. Please retry shortly.' });
+          return;
+        }
+
+        res.json({
+          success: true,
+          newItemsCount: outcome.result.newlyAdded.length,
+          autoResolvedCount: outcome.result.autoResolvedCount,
+          item: outcome.result.newlyAdded[0] || newsItems[0] || null,
+          stats: calculateDaemonStats(),
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/system/fetch-live-feeds',
+    validateOriginAndCsrf,
+    pollLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const outcome = await runPollWithLock();
+        if (outcome.busy) {
+          res.status(409).json({ error: 'A live feed poll is already in progress. Please retry shortly.' });
+          return;
+        }
+
+        res.json({
+          success: true,
+          newItemsCount: outcome.result.newlyAdded.length,
+          updatedCount: outcome.result.updatedCount,
+          autoResolvedCount: outcome.result.autoResolvedCount,
+          scannedSources: outcome.result.scannedSources,
+          items: outcome.result.newlyAdded,
+          stats: calculateDaemonStats(),
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/system/dispatch-teams',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response) => {
+      const parsed = DispatchItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const itemIndex = newsItems.findIndex((i) => i.id === parsed.data.itemId);
+      if (itemIndex === -1) {
+        res.status(404).json({ error: 'News item not found' });
+        return;
+      }
+
+      const item = newsItems[itemIndex];
+      const receipt = await dispatchToMSTeamsChannel(daemonConfig.msTeamsWebhookUrl, item);
+      item.teamsDispatch = receipt;
+
+      newsItems[itemIndex] = { ...item };
+      broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
+
+      res.json({ success: receipt.dispatched, item, receipt, stats: calculateDaemonStats() });
+    }
+  );
+
+  app.post(
+    '/api/system/test-whatsapp',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response) => {
+      const parsed = TestWhatsAppSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const testConfig: SystemDaemonConfig = {
+        ...daemonConfig,
+        whatsAppMethod: parsed.data.method || daemonConfig.whatsAppMethod,
+        whatsAppPhone: parsed.data.phone ?? daemonConfig.whatsAppPhone,
+        whatsAppCallMeBotApiKey: parsed.data.apiKey ?? daemonConfig.whatsAppCallMeBotApiKey,
+        whatsAppCustomWebhookUrl: parsed.data.webhookUrl ?? daemonConfig.whatsAppCustomWebhookUrl,
+        openWaServerUrl: parsed.data.openWaServerUrl ?? daemonConfig.openWaServerUrl,
+        openWaSessionId: parsed.data.openWaSessionId ?? daemonConfig.openWaSessionId,
+        openWaApiKey: parsed.data.openWaApiKey ?? daemonConfig.openWaApiKey,
+        openWaChatId: parsed.data.openWaChatId ?? daemonConfig.openWaChatId,
+      };
+
+      const method = testConfig.whatsAppMethod || 'OPENWA';
+      if (method === 'WEBHOOK' && testConfig.whatsAppCustomWebhookUrl?.trim()) {
+        const check = await validateOutboundUrl(testConfig.whatsAppCustomWebhookUrl.trim(), 'WHATSAPP_WEBHOOK');
+        if (!check.allowed) {
+          res.status(400).json({ error: check.reason });
+          return;
+        }
+      }
+      if (method === 'OPENWA' && testConfig.openWaServerUrl?.trim()) {
+        const check = await validateOutboundUrl(testConfig.openWaServerUrl.trim(), 'OPENWA');
+        if (!check.allowed) {
+          res.status(400).json({ error: check.reason });
+          return;
+        }
+      }
+
+      // Strictly use dedicated synthetic [TEST] item; never touch live incidents, receipts, or saved config
+      const targetItem = buildSampleTestItem();
+      const receipt = await dispatchToWhatsAppChannel(testConfig, targetItem, outboundRequest);
+
+      res.json({ receipt, stats: calculateDaemonStats() });
+    }
+  );
+
+  app.post(
+    '/api/system/dispatch-whatsapp',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response) => {
+      const parsed = DispatchItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const itemIndex = newsItems.findIndex((i) => i.id === parsed.data.itemId);
+      if (itemIndex === -1) {
+        res.status(404).json({ error: 'News item not found' });
+        return;
+      }
+
+      const item = newsItems[itemIndex];
+      const receipt = await dispatchToWhatsAppChannel(daemonConfig, item);
+      item.whatsAppDispatch = receipt;
+
+      newsItems[itemIndex] = { ...item };
+      broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
+
+      res.json({ success: receipt.dispatched, item, receipt, stats: calculateDaemonStats() });
+    }
+  );
+
+  app.post(
+    '/api/system/test-email',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response) => {
+      const parsed = TestEmailSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      // Strictly use dedicated synthetic [TEST] item; never touch live incidents, receipts, or saved config
+      const targetItem = buildSampleTestItem();
+
+      const testConfig: SystemDaemonConfig = {
+        ...daemonConfig,
+        emailRecipients: parsed.data.emailRecipients ?? daemonConfig.emailRecipients,
+        emailSender: parsed.data.emailSender ?? daemonConfig.emailSender,
+        emailSmtpHost: parsed.data.emailSmtpHost ?? daemonConfig.emailSmtpHost,
+      };
+
+      const receipt = await dispatchToEmailChannel(testConfig, targetItem);
+
+      res.json({ receipt, stats: calculateDaemonStats() });
+    }
+  );
+
+  app.post(
+    '/api/system/dispatch-email',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response) => {
+      const parsed = DispatchItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const itemIndex = newsItems.findIndex((i) => i.id === parsed.data.itemId);
+      if (itemIndex === -1) {
+        res.status(404).json({ error: 'News item not found' });
+        return;
+      }
+
+      const item = newsItems[itemIndex];
+      const receipt = await dispatchToEmailChannel(daemonConfig, item);
+      item.emailDispatch = receipt;
+
+      newsItems[itemIndex] = { ...item };
+      broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
+
+      res.json({ success: receipt.dispatched, item, receipt, stats: calculateDaemonStats() });
+    }
+  );
+
+  app.post(
+    '/api/system/resolve-item',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    (req: Request, res: Response) => {
+      const parsed = ResolveItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid request payload', details: parsed.error.issues.map((i) => i.message) });
+        return;
+      }
+
+      const itemIndex = newsItems.findIndex((i) => i.id === parsed.data.itemId);
+      if (itemIndex === -1) {
+        res.status(404).json({ error: 'Item not found' });
+        return;
+      }
+
+      const item = newsItems[itemIndex];
+      item.status = 'RESOLVED';
+      item.resolvedAt = new Date().toISOString();
+      item.resolutionNote =
+        parsed.data.resolutionNote ||
+        'Runway surface inspection complete and emergency hold lifted. Normal flight operations restored.';
+      item.hasSeverityChanged = false;
+
+      if (item.incidentFingerprint) {
+        const tracked = trackedIncidents.get(item.incidentFingerprint);
+        if (tracked) {
+          tracked.lastSeverity = 'LOW';
+        }
+      }
+
+      newsItems[itemIndex] = { ...item };
+      broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
+
+      res.json({ success: true, item, stats: calculateDaemonStats() });
+    }
+  );
+
+  app.post(
+    '/api/system/reset',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (_req: Request, res: Response) => {
+      newsItems = [];
+      autoClearedNormalCount = 0;
+      clearedIncidentHistory.clear();
+      trackedIncidents.clear();
+      reportedErrorMessages.clear();
+      flightAwareCache.clear();
+      broadcastSSE('RESET', { newsItems, stats: calculateDaemonStats() });
+      runPollWithLock().catch((err) =>
+        console.warn('[SkyAlert] Post-reset live scan notice:', sanitizeSecretText(err instanceof Error ? err.message : String(err)))
+      );
+      res.json({ success: true, count: newsItems.length });
+    }
+  );
+
+  // Centralized Error Handler — hides stack traces, PII, and internal secrets
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof PollTimeoutError) {
+      res.status(504).json({ error: err.message });
+      return;
+    }
+    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    if (err instanceof ZodError) {
+      res.status(400).json({ error: 'Validation failed', details: err.issues.map((i) => i.message) });
+      return;
+    }
+
+    const safeMessage = sanitizeSecretText(err instanceof Error ? err.message : String(err));
+    console.error('[SkyAlert Server] Request error:', safeMessage);
+    res.status(500).json({ error: 'Internal server error.' });
+  });
+
+  const stopTimers = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    for (const entry of Array.from(sseClients.values())) {
+      closeSseClient(entry);
+    }
+  };
+
+  return { app, authManager, stopTimers, runPollWithLock };
+}
 
 async function startServer() {
+  const port = Number(process.env.PORT) || 3000;
+  const { app, runPollWithLock } = createApp();
   const isProduction = process.env.NODE_ENV === 'production';
 
   if (!isProduction) {
@@ -3777,22 +4521,34 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`SkyAlert live flight disruption system running on 0.0.0.0:${port} [${process.env.NODE_ENV || 'development'}]`);
-    // Auto-feed validated live data immediately on startup without manual approval
     if (daemonConfig.systemArmed) {
-      processLiveFeedScan()
-        .then((res) => {
-          console.log(
-            `[SkyAlert] Initial live feed scan complete (${res.scannedSources.length} verified feeds): ${res.newlyAdded.length} active alert(s) ingested.`
-          );
+      runPollWithLock()
+        .then((outcome) => {
+          if (!outcome.busy) {
+            console.log(
+              `[SkyAlert] Initial live feed scan complete (${outcome.result.scannedSources.length} verified feeds): ${outcome.result.newlyAdded.length} active alert(s) ingested.`
+            );
+          }
         })
         .catch((err) => {
-          console.warn('[SkyAlert] Initial live feed scan notice:', err);
+          console.warn('[SkyAlert] Initial live feed scan notice:', sanitizeSecretText(err instanceof Error ? err.message : String(err)));
         });
     }
   });
 }
 
-startServer().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+const isMainEntry =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === __filename &&
+  process.env.NODE_ENV !== 'test' &&
+  !process.env.VITEST;
+
+if (isMainEntry) {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', sanitizeSecretText(err instanceof Error ? err.message : String(err)));
+    process.exit(1);
+  });
+}
+

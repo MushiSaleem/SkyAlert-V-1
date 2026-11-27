@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { IngestedNewsItem } from '../types/alert';
-import { X, Send, Copy, Check, Code, ExternalLink } from 'lucide-react';
+import { IngestedNewsItem, UserRole } from '../types/alert';
+import { X, Send, Copy, Check, Code } from 'lucide-react';
 import { buildTeamsAdaptiveCard, buildTeamsMessageCard } from '../utils/notificationFormatters';
 
 interface TeamsCardPreviewModalProps {
   item: IngestedNewsItem | null;
+  userRole: UserRole;
   isOpen: boolean;
   onClose: () => void;
   onDispatchToTeams: (itemId: string) => void;
@@ -13,6 +14,7 @@ interface TeamsCardPreviewModalProps {
 
 export const TeamsCardPreviewModal: React.FC<TeamsCardPreviewModalProps> = ({
   item,
+  userRole,
   isOpen,
   onClose,
   onDispatchToTeams,
@@ -22,6 +24,15 @@ export const TeamsCardPreviewModal: React.FC<TeamsCardPreviewModalProps> = ({
   const [copied, setCopied] = useState(false);
 
   if (!isOpen || !item) return null;
+
+  const canOperate = userRole === 'ADMIN' || userRole === 'OPERATOR';
+  const teamsStatusLabel = item.teamsDispatch?.dispatched
+    ? 'Delivered'
+    : item.teamsDispatch?.status === 'REQUEST_FAILED'
+    ? 'Failed'
+    : item.isDuplicateDropped
+    ? 'Suppressed'
+    : 'Not Configured';
 
   const messageCardPayload = buildTeamsMessageCard(item);
   const adaptiveCardPayload = buildTeamsAdaptiveCard(item);
@@ -198,15 +209,23 @@ export const TeamsCardPreviewModal: React.FC<TeamsCardPreviewModalProps> = ({
 
         {/* Footer */}
         <div className="flex items-center justify-between border-t border-slate-800 px-5 py-3.5 bg-slate-950">
-          <div className="text-slate-400 text-[11px]">
+          <div className="text-slate-400 text-[11px]" title={item.teamsDispatch?.responseDetail || undefined}>
             Delivery Status:{' '}
-            <strong className="text-white">
-              {item.teamsDispatch?.dispatched ? 'Delivered' : 'Pending'}
+            <strong
+              className={
+                item.teamsDispatch?.dispatched
+                  ? 'text-emerald-300'
+                  : item.teamsDispatch?.status === 'REQUEST_FAILED'
+                  ? 'text-red-300'
+                  : 'text-slate-200'
+              }
+            >
+              {teamsStatusLabel}
             </strong>
           </div>
 
           <div className="flex items-center gap-2">
-            {!item.isFilteredOut && (
+            {canOperate && !item.isFilteredOut && (
               <button
                 onClick={() => onDispatchToTeams(item.id)}
                 disabled={isDispatching}

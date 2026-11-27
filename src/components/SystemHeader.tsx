@@ -1,5 +1,5 @@
 import React from 'react';
-import { SystemDaemonConfig, SystemDaemonStats } from '../types/alert';
+import { AuthSessionUser, PublicSystemDaemonConfig, SystemDaemonStats } from '../types/alert';
 import {
   Sliders,
   Sparkles,
@@ -10,11 +10,14 @@ import {
   Globe,
   Volume2,
   VolumeX,
+  LogOut,
+  UserCheck,
 } from 'lucide-react';
 
 interface SystemHeaderProps {
-  config: SystemDaemonConfig;
+  config: PublicSystemDaemonConfig;
   stats: SystemDaemonStats;
+  currentUser: AuthSessionUser;
   isPolling: boolean;
   isFetchingLive?: boolean;
   onToggleArmed: () => void;
@@ -24,11 +27,12 @@ interface SystemHeaderProps {
   onOpenConfigModal: () => void;
   onOpenIngestModal: () => void;
   onResetSystem: () => void;
+  onLogout: () => void;
 }
 
 export const SystemHeader: React.FC<SystemHeaderProps> = ({
   config,
-  stats,
+  currentUser,
   isPolling,
   isFetchingLive = false,
   onToggleArmed,
@@ -38,10 +42,14 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
   onOpenConfigModal,
   onOpenIngestModal,
   onResetSystem,
+  onLogout,
 }) => {
+  const isAdmin = currentUser.role === 'ADMIN';
+  const canOperate = currentUser.role === 'ADMIN' || currentUser.role === 'OPERATOR';
+
   return (
     <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#07080d]/80 backdrop-blur-2xl px-4 sm:px-8 py-3.5 transition-all">
-      <div className="max-w-7xl mx-auto flex items-center justify-between gap-6">
+      <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
         {/* Zone 1: Brand wordmark */}
         <div className="flex items-center gap-3 shrink-0">
           <a href="/" className="text-base sm:text-lg font-semibold tracking-tight text-white whitespace-nowrap">
@@ -49,41 +57,48 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
           </a>
           <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400 border-l border-white/[0.1] pl-3">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Company Protected Lines</span>
+            <span>Authenticated Control Plane</span>
           </span>
         </div>
 
-        {/* Zone 2: Quick Status Links */}
-        <nav className="hidden md:flex items-center gap-6 text-xs text-slate-400">
+        {/* Zone 2: Quick Status Links (Redacted state only) */}
+        <nav className="hidden xl:flex items-center gap-5 text-xs text-slate-400">
           <span className="hover:text-white transition-colors cursor-default">
-            WhatsApp Line {config.whatsAppPhone ? '· Ready' : '· Awaiting Number'}
+            WhatsApp {config.secrets.whatsAppPhone.configured ? `· ${config.secrets.whatsAppPhone.masked}` : '· Not Configured'}
           </span>
           <span className="hover:text-white transition-colors cursor-default">
-            MS Teams {config.msTeamsWebhookUrl ? '· Linked' : '· Standby'}
+            MS Teams {config.secrets.msTeamsWebhookUrl.configured ? '· Linked' : '· Not Configured'}
           </span>
           <span className="hover:text-white transition-colors cursor-default">
-            Email Relay {config.emailRecipients ? '· Active' : '· Standby'}
+            Email {config.secrets.emailRecipients.configured ? '· Transport Unwired' : '· Not Configured'}
           </span>
           <span className="text-sky-400 cursor-default">
-            Deduplication · Armed
+            Dedup · {config.dedupEnabled ? 'Armed' : 'Off'}
           </span>
         </nav>
 
         {/* Zone 3: Primary Actions */}
         <div className="flex items-center gap-2 shrink-0">
-          {/* Armed toggle */}
-          <button
-            onClick={onToggleArmed}
-            className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 border transition-all ${
-              config.systemArmed
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
-                : 'bg-white/[0.04] border-white/[0.1] text-slate-400 hover:text-white'
-            }`}
-            title={config.systemArmed ? 'Pause Wire Polling' : 'Resume Wire Polling'}
-          >
-            <Power className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{config.systemArmed ? 'Armed' : 'Paused'}</span>
-          </button>
+          <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-[11px] font-mono text-slate-300">
+            <UserCheck className="w-3 h-3 text-cyan-400" />
+            <span>{currentUser.username}</span>
+            <span className="text-cyan-400 font-semibold">({currentUser.role})</span>
+          </span>
+
+          {isAdmin && (
+            <button
+              onClick={onToggleArmed}
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 border transition-all ${
+                config.systemArmed
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'bg-white/[0.04] border-white/[0.1] text-slate-400 hover:text-white'
+              }`}
+              title={config.systemArmed ? 'Pause Wire Polling' : 'Resume Wire Polling'}
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{config.systemArmed ? 'Armed' : 'Paused'}</span>
+            </button>
+          )}
 
           {/* Sound Mute / Unmute Button */}
           <button
@@ -108,53 +123,64 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
             )}
           </button>
 
-          {/* Fetch Live Feeds Button */}
-          <button
-            onClick={onFetchLiveFeeds}
-            disabled={isFetchingLive}
-            className="px-3 py-1.5 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            title="Fetch real-time GDACS global disasters, NOAA hurricanes, USGS Japan earthquakes, FAA closures, and airline travel waivers"
-          >
-            <Globe className={`w-3.5 h-3.5 ${isFetchingLive ? 'animate-spin text-cyan-400' : 'text-cyan-400'}`} />
-            <span className="hidden sm:inline">{isFetchingLive ? 'Checking Feeds...' : 'Fetch Live Feeds'}</span>
-          </button>
+          {canOperate && (
+            <>
+              <button
+                onClick={onFetchLiveFeeds}
+                disabled={isFetchingLive}
+                className="px-3 py-1.5 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                title="Fetch live aviation feeds"
+              >
+                <Globe className={`w-3.5 h-3.5 ${isFetchingLive ? 'animate-spin text-cyan-400' : 'text-cyan-400'}`} />
+                <span className="hidden sm:inline">{isFetchingLive ? 'Checking Feeds...' : 'Fetch Live Feeds'}</span>
+              </button>
 
-          {/* Trigger Immediate Poll */}
-          <button
-            onClick={onTriggerPoll}
-            disabled={isPolling}
-            className="px-3 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 border border-white/[0.1] text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            title="Poll global feeds immediately"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isPolling ? 'animate-spin text-slate-400' : ''}`} />
-            <span className="hidden sm:inline">Poll Sample</span>
-          </button>
+              <button
+                onClick={onTriggerPoll}
+                disabled={isPolling}
+                className="px-3 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 border border-white/[0.1] text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                title="Poll global feeds immediately"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isPolling ? 'animate-spin text-slate-400' : ''}`} />
+                <span className="hidden sm:inline">Poll Now</span>
+              </button>
 
-          {/* Ingest item */}
-          <button
-            onClick={onOpenIngestModal}
-            className="px-3.5 py-1.5 rounded-xl bg-white text-slate-950 font-medium text-xs hover:bg-slate-200 transition-colors flex items-center gap-1.5 shadow-sm"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-slate-950" />
-            <span>Ingest Alert</span>
-          </button>
+              <button
+                onClick={onOpenIngestModal}
+                className="px-3.5 py-1.5 rounded-xl bg-white text-slate-950 font-medium text-xs hover:bg-slate-200 transition-colors flex items-center gap-1.5 shadow-sm"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-slate-950" />
+                <span>Ingest Alert</span>
+              </button>
+            </>
+          )}
 
-          {/* Config */}
-          <button
-            onClick={onOpenConfigModal}
-            className="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 hover:text-white border border-white/[0.08] transition-colors"
-            title="Pipeline & Threshold Settings"
-          >
-            <Sliders className="w-3.5 h-3.5" />
-          </button>
+          {isAdmin && (
+            <>
+              <button
+                onClick={onOpenConfigModal}
+                className="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 hover:text-white border border-white/[0.08] transition-colors"
+                title="Pipeline & Threshold Settings"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+              </button>
 
-          {/* Reset */}
+              <button
+                onClick={onResetSystem}
+                className="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-slate-400 hover:text-white border border-white/[0.08] transition-colors"
+                title="Reset Feeds to Baseline"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+
           <button
-            onClick={onResetSystem}
-            className="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-slate-400 hover:text-white border border-white/[0.08] transition-colors"
-            title="Reset Feeds to Baseline"
+            onClick={onLogout}
+            className="p-2 rounded-xl bg-white/[0.04] hover:bg-red-950/50 text-slate-400 hover:text-red-300 border border-white/[0.08] transition-colors"
+            title="Sign Out"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
+            <LogOut className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>

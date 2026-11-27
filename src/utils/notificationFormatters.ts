@@ -246,6 +246,16 @@ export function buildWhatsAppShareUrl(phone: string, item: IngestedNewsItem): st
   return `https://wa.me/?text=${encodeURIComponent(message)}`;
 }
 
+export function escapeHtml(value: unknown): string {
+  const str = String(value ?? '');
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
  * Formats an executive incident email for Company Protected Email Lines
  */
@@ -282,6 +292,19 @@ NOTAM REFERENCE: ${item.notamCode || 'ICAO-OPS-URGENT'}
 Dispatched automatically by SkyAlert Company Data-Protected Line
 `.trim();
 
+  const safeTag = escapeHtml(tag);
+  const safeScore = escapeHtml(item.priorityScore);
+  const safeHeadline = escapeHtml(item.headline);
+  const safeSummary = escapeHtml(item.summary);
+  const safeDelayed = escapeHtml(item.estimatedDelayedFlights.toLocaleString());
+  const safeCancelled = escapeHtml(item.estimatedCancelledFlights.toLocaleString());
+  const safeAvgDelay = escapeHtml(item.avgDelayMinutes);
+  const safeAirports = escapeHtml(item.impactedAirports.join(', ') || 'Global routing');
+  const safeDirective = escapeHtml(
+    item.recommendedAction || 'Monitor ATC restrictions and execute station diversion plans.'
+  );
+  const safeNotam = escapeHtml(item.notamCode || 'ICAO-OPS-URGENT');
+
   const htmlBody = `
 <!DOCTYPE html>
 <html>
@@ -302,36 +325,36 @@ Dispatched automatically by SkyAlert Company Data-Protected Line
 </head>
 <body>
   <div class="card">
-    <div class="badge">${tag} &bull; SCORE ${item.priorityScore}/100</div>
-    <h1 class="title">${item.headline}</h1>
-    <p class="summary">${item.summary}</p>
+    <div class="badge">${safeTag} &bull; SCORE ${safeScore}/100</div>
+    <h1 class="title">${safeHeadline}</h1>
+    <p class="summary">${safeSummary}</p>
     
     <div class="metrics">
       <div>
         <div class="metric-label">Delayed Flights</div>
-        <div class="metric-value" style="color: #f59e0b;">~${item.estimatedDelayedFlights.toLocaleString()}</div>
+        <div class="metric-value" style="color: #f59e0b;">~${safeDelayed}</div>
       </div>
       <div>
         <div class="metric-label">Cancellations</div>
-        <div class="metric-value" style="color: #ef4444;">~${item.estimatedCancelledFlights.toLocaleString()}</div>
+        <div class="metric-value" style="color: #ef4444;">~${safeCancelled}</div>
       </div>
       <div>
         <div class="metric-label">Average Delay</div>
-        <div class="metric-value" style="color: #06b6d4;">+${item.avgDelayMinutes}m</div>
+        <div class="metric-value" style="color: #06b6d4;">+${safeAvgDelay}m</div>
       </div>
       <div>
         <div class="metric-label">Impacted Hubs</div>
-        <div class="metric-value" style="font-size: 13px; color: #ffffff;">${item.impactedAirports.join(', ')}</div>
+        <div class="metric-value" style="font-size: 13px; color: #ffffff;">${safeAirports}</div>
       </div>
     </div>
 
     <div class="directive">
       <strong>Operational Directive:</strong><br>
-      ${item.recommendedAction || 'Monitor ATC restrictions and execute station diversion plans.'}
+      ${safeDirective}
     </div>
 
     <div class="footer">
-      NOTAM Ref: ${item.notamCode || 'ICAO-OPS-URGENT'} &bull; Dispatched via SkyAlert Company Protected Line
+      NOTAM Ref: ${safeNotam} &bull; Dispatched via SkyAlert Company Protected Line
     </div>
   </div>
 </body>
