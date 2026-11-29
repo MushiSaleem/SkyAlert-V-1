@@ -322,6 +322,7 @@ export interface SafeRequestOptions {
   maxResponseBytes?: number;
   lookupFn?: DnsLookupFn;
   ca?: string | Buffer | Array<string | Buffer>;
+  signal?: AbortSignal;
 }
 
 export interface SafeResponse {
@@ -334,119 +335,208 @@ export async function safeOutboundHttpsRequest(
   rawUrl: string,
   options: SafeRequestOptions
 ): Promise<SafeResponse> {
-  const validation = await validateOutboundUrl(rawUrl, options.purpose, options.lookupFn);
-  if (!validation.allowed || !validation.url || !validation.resolvedAddresses?.length) {
-    throw new Error(validation.reason || 'Outbound URL rejected by security policy.');
-  }
-
-  const targetUrl = validation.url;
-  const validatedAddresses = validation.resolvedAddresses.map((entry) => ({
-    address: entry.address,
-    family: entry.family,
-  }));
-  const pinned = validatedAddresses[0];
-  const timeoutMs = options.timeoutMs ?? 6000;
+  const timeoutMs = Math.max(1, options.timeoutMs ?? 6000);
   const maxBytes = options.maxResponseBytes ?? 64 * 1024;
+  const startedAt = Date.now();
+  const deadlineErrorMessage = `Outbound HTTPS request timed out after exceeding ${timeoutMs}ms absolute deadline.`;
 
   return new Promise<SafeResponse>((resolve, reject) => {
     let settled = false;
+    let timedOut = false;
+    let deadlineTimer: NodeJS.Timeout | null = null;
+    let activeReq: ReturnType<typeof https.request> | null = null;
+    let activeRes: import('node:http').IncomingMessage | null = null;
+
+    const cleanup = () => {
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
+    };
+
+    const destroyTransport = (reasonErr: Error) => {
+      if (activeRes && !activeRes.destroyed) {
+        activeRes.destroy(reasonErr);
+      }
+      if (activeReq && !activeReq.destroyed) {
+        activeReq.destroy(reasonErr);
+      }
+    };
+
     const settleResolve = (value: SafeResponse) => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(value);
     };
+
     const settleReject = (err: unknown) => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
-    const pinnedLookup: https.RequestOptions['lookup'] = (_host, opts, cb) => {
-      const callback =
-        typeof opts === 'function'
-          ? (opts as unknown as (
-              err: NodeJS.ErrnoException | null,
-              address: string | dns.LookupAddress[],
-              family?: number
-            ) => void)
-          : (cb as unknown as (
-              err: NodeJS.ErrnoException | null,
-              address: string | dns.LookupAddress[],
-              family?: number
-            ) => void);
-
-      const allRequested = typeof opts === 'object' && opts !== null && opts.all === true;
-      if (allRequested) {
-        callback(null, validatedAddresses);
-        return;
-      }
-      callback(null, pinned.address, pinned.family);
+    const onExternalAbort = () => {
+      const reason = options.signal?.reason;
+      const err =
+        reason instanceof Error ? reason : new Error('Outbound HTTPS request aborted by caller signal.');
+      destroyTransport(err);
+      settleReject(err);
     };
 
-    const req = https.request(
-      {
-        protocol: 'https:',
-        hostname: targetUrl.hostname,
-        port: 443,
-        path: `${targetUrl.pathname}${targetUrl.search}`,
-        method: options.method,
-        headers: options.headers,
-        timeout: timeoutMs,
-        servername: targetUrl.hostname,
-        ...(options.ca ? { ca: options.ca } : {}),
-        // Pin socket connection strictly to the validated DNS address(es) to prevent DNS rebinding
-        lookup: pinnedLookup,
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        // Never follow redirects automatically (prevent open-redirect SSRF bypass)
-        if (status >= 300 && status < 400) {
-          res.resume();
-          req.destroy();
-          settleReject(new Error(`Outbound redirects are blocked by security policy (HTTP ${status}).`));
+    if (options.signal?.aborted) {
+      onExternalAbort();
+      return;
+    }
+
+    if (options.signal) {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    // Absolute wall-clock deadline starting immediately (covers DNS, TLS, headers, and full body)
+    deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      const err = new Error(deadlineErrorMessage);
+      destroyTransport(err);
+      settleReject(err);
+    }, timeoutMs);
+
+    void (async () => {
+      const validation = await validateOutboundUrl(rawUrl, options.purpose, options.lookupFn);
+      if (settled || timedOut) return;
+
+      if (!validation.allowed || !validation.url || !validation.resolvedAddresses?.length) {
+        settleReject(new Error(validation.reason || 'Outbound URL rejected by security policy.'));
+        return;
+      }
+
+      const remainingMs = timeoutMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) {
+        timedOut = true;
+        settleReject(new Error(deadlineErrorMessage));
+        return;
+      }
+
+      const targetUrl = validation.url;
+      const validatedAddresses = validation.resolvedAddresses.map((entry) => ({
+        address: entry.address,
+        family: entry.family,
+      }));
+      const pinned = validatedAddresses[0];
+
+      const pinnedLookup: https.RequestOptions['lookup'] = (_host, opts, cb) => {
+        const callback =
+          typeof opts === 'function'
+            ? (opts as unknown as (
+                err: NodeJS.ErrnoException | null,
+                address: string | dns.LookupAddress[],
+                family?: number
+              ) => void)
+            : (cb as unknown as (
+                err: NodeJS.ErrnoException | null,
+                address: string | dns.LookupAddress[],
+                family?: number
+              ) => void);
+
+        const allRequested = typeof opts === 'object' && opts !== null && opts.all === true;
+        if (allRequested) {
+          callback(null, validatedAddresses);
           return;
         }
+        callback(null, pinned.address, pinned.family);
+      };
 
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-
-        res.on('data', (chunk: Buffer) => {
-          totalBytes += chunk.length;
-          if (totalBytes > maxBytes) {
+      const req = https.request(
+        {
+          protocol: 'https:',
+          hostname: targetUrl.hostname,
+          port: 443,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          method: options.method,
+          headers: options.headers,
+          timeout: remainingMs,
+          servername: targetUrl.hostname,
+          ...(options.ca ? { ca: options.ca } : {}),
+          // Pin socket connection strictly to the validated DNS address(es) to prevent DNS rebinding
+          lookup: pinnedLookup,
+        },
+        (res) => {
+          activeRes = res;
+          if (settled || timedOut) {
             res.destroy();
             req.destroy();
-            settleReject(new Error('Outbound response exceeded maximum permitted size limit.'));
             return;
           }
-          chunks.push(chunk);
-        });
 
-        res.on('end', () => {
-          const bodyText = Buffer.concat(chunks).toString('utf-8');
-          settleResolve({
-            ok: status >= 200 && status < 300,
-            status,
-            bodyText,
+          const status = res.statusCode ?? 0;
+          // Never follow redirects automatically (prevent open-redirect SSRF bypass)
+          if (status >= 300 && status < 400) {
+            res.resume();
+            req.destroy();
+            settleReject(new Error(`Outbound redirects are blocked by security policy (HTTP ${status}).`));
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+
+          res.on('data', (chunk: Buffer) => {
+            if (settled || timedOut) {
+              res.destroy();
+              req.destroy();
+              return;
+            }
+            totalBytes += chunk.length;
+            if (totalBytes > maxBytes) {
+              res.destroy();
+              req.destroy();
+              settleReject(new Error('Outbound response exceeded maximum permitted size limit.'));
+              return;
+            }
+            chunks.push(chunk);
           });
-        });
 
-        res.on('error', (err) => {
-          settleReject(err);
-        });
+          res.on('end', () => {
+            if (settled || timedOut) return;
+            const bodyText = Buffer.concat(chunks).toString('utf-8');
+            settleResolve({
+              ok: status >= 200 && status < 300,
+              status,
+              bodyText,
+            });
+          });
+
+          res.on('error', (err) => {
+            settleReject(err);
+          });
+        }
+      );
+
+      activeReq = req;
+
+      req.on('timeout', () => {
+        req.destroy(new Error(deadlineErrorMessage));
+      });
+
+      req.on('error', (err) => {
+        settleReject(err);
+      });
+
+      if (settled || timedOut) {
+        destroyTransport(new Error(deadlineErrorMessage));
+        return;
       }
-    );
 
-    req.on('timeout', () => {
-      req.destroy(new Error(`Outbound HTTPS request timed out after ${timeoutMs}ms.`));
-    });
-
-    req.on('error', (err) => {
+      if (options.body) {
+        req.write(options.body);
+      }
+      req.end();
+    })().catch((err) => {
       settleReject(err);
     });
-
-    if (options.body) {
-      req.write(options.body);
-    }
-    req.end();
   });
 }

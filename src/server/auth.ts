@@ -123,17 +123,81 @@ export function parseTrustProxySetting(
   return tokens.length === 1 ? tokens[0] : tokens;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
+}
+
+export function parseTrustedOrigins(rawInput?: string | string[]): Set<string> {
+  const effective = rawInput !== undefined ? rawInput : process.env.SKYALERT_TRUSTED_ORIGINS;
+  const entries = Array.isArray(effective)
+    ? effective.map((s) => s.trim()).filter(Boolean)
+    : (effective ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+  const origins = new Set<string>();
+  for (const entry of entries) {
+    if (entry.includes('*')) {
+      throw new Error(
+        `Invalid SKYALERT_TRUSTED_ORIGINS entry "${entry}": wildcards (*) are forbidden; specify exact origins.`
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new Error(
+        `Invalid SKYALERT_TRUSTED_ORIGINS entry "${entry}": must be a valid HTTP(S) origin (e.g. https://preview.example.com).`
+      );
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(
+        `Invalid SKYALERT_TRUSTED_ORIGINS entry "${entry}": only http:// (loopback) and https:// origins are permitted.`
+      );
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error(
+        `Invalid SKYALERT_TRUSTED_ORIGINS entry "${entry}": embedded credentials are forbidden.`
+      );
+    }
+    if (
+      parsed.pathname !== '/' ||
+      parsed.search ||
+      parsed.hash ||
+      entry.endsWith('/') ||
+      entry.includes('?') ||
+      entry.includes('#')
+    ) {
+      throw new Error(
+        `Invalid SKYALERT_TRUSTED_ORIGINS entry "${entry}": origin must not include paths, trailing slashes, query strings, or fragments.`
+      );
+    }
+    if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+      throw new Error(
+        `Invalid SKYALERT_TRUSTED_ORIGINS entry "${entry}": remote http:// origins are forbidden; use https:// or loopback http://.`
+      );
+    }
+    origins.add(parsed.origin.toLowerCase());
+  }
+
+  return origins;
+}
+
 export class SkyAlertAuthManager {
   private readonly signingSecret: Buffer;
   private readonly credentials = new Map<string, StoredCredential>();
   private readonly sessions = new Map<string, SessionRecord>();
   private readonly sessionTtlMs: number;
   private readonly isProduction: boolean;
+  private readonly trustedOrigins: Set<string>;
   private adminConfiguredFromEnv = false;
 
   constructor(options?: {
     nodeEnv?: string;
     appUrl?: string;
+    trustedOrigins?: string | string[];
     sessionSecret?: string;
     adminPasscode?: string;
     operatorPasscode?: string;
@@ -142,6 +206,7 @@ export class SkyAlertAuthManager {
   }) {
     const envName = (options?.nodeEnv ?? process.env.NODE_ENV ?? 'development').trim().toLowerCase();
     this.isProduction = envName === 'production';
+    this.trustedOrigins = parseTrustedOrigins(options?.trustedOrigins);
 
     const envSecret = (options?.sessionSecret ?? process.env.SKYALERT_SESSION_SECRET ?? '').trim();
     const adminPass = (options?.adminPasscode ?? process.env.SKYALERT_ADMIN_PASSCODE ?? '').trim();
@@ -206,6 +271,10 @@ export class SkyAlertAuthManager {
 
   isProductionMode(): boolean {
     return this.isProduction;
+  }
+
+  getTrustedOrigins(): string[] {
+    return Array.from(this.trustedOrigins);
   }
 
   isBootstrapRequired(): boolean {
@@ -415,6 +484,7 @@ export interface OriginCsrfOptions {
   isProduction: boolean;
   trustProxyEnabled: boolean;
   appUrl?: string;
+  trustedOrigins?: string | string[];
 }
 
 function extractHostnameFromHostHeader(hostHeader: string): string | null {
@@ -429,15 +499,11 @@ function extractHostnameFromHostHeader(hostHeader: string): string | null {
   }
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
-}
-
 export function createOriginAndCsrfValidator(options: OriginCsrfOptions) {
   const configuredAppUrl = (options.appUrl ?? process.env.APP_URL ?? '').trim();
   const parsedAppUrl =
     configuredAppUrl && configuredAppUrl !== 'MY_APP_URL' ? isValidHttpUrl(configuredAppUrl) : null;
+  const explicitTrustedOrigins = parseTrustedOrigins(options.trustedOrigins);
 
   return function validateOriginAndCsrf(req: Request, res: Response, next: NextFunction) {
     const method = req.method.toUpperCase();
@@ -473,30 +539,35 @@ export function createOriginAndCsrfValidator(options: OriginCsrfOptions) {
       allowedOrigins.add(parsedAppUrl.origin.toLowerCase());
     }
 
-    // In production, enforce canonical APP_URL origin strictly (no Host or X-Forwarded-Host trust).
-    // In non-production, allow same-host HTTPS or loopback HTTP origins (localhost / 127.0.0.1 / ::1),
-    // never arbitrary remote HTTP origins and never downgrading an HTTPS APP_URL's own host.
+    // In production, enforce ONLY the canonical APP_URL origin strictly (no Host, X-Forwarded-Host,
+    // loopback exceptions, or SKYALERT_TRUSTED_ORIGINS overrides).
+    // In non-production, allow configured APP_URL, explicitly allowlisted SKYALERT_TRUSTED_ORIGINS,
+    // and loopback hosts (localhost / 127.0.0.1 / ::1) matching Host (or X-Forwarded-Host when trustProxyEnabled),
+    // without downgrading an HTTPS APP_URL on that same loopback host.
     if (!options.isProduction) {
+      for (const trustedOrigin of explicitTrustedOrigins) {
+        allowedOrigins.add(trustedOrigin);
+      }
+
       const fwdHost = options.trustProxyEnabled
         ? req.headers['x-forwarded-host']?.toString().split(',')[0].trim()
         : undefined;
       const host = (fwdHost || req.headers.host || '').toString().split(',')[0].trim();
-      const fwdProto = options.trustProxyEnabled
-        ? req.headers['x-forwarded-proto']?.toString().split(',')[0].trim().toLowerCase()
-        : undefined;
-      const proto = fwdProto === 'https' || fwdProto === 'http' ? fwdProto : (req.protocol || 'http').toLowerCase();
 
       if (host) {
         const hostName = extractHostnameFromHostHeader(host);
-        if (hostName) {
-          const isDowngradeOfAppUrlHost =
-            parsedAppUrl?.protocol === 'https:' &&
-            proto === 'http' &&
-            parsedAppUrl.host.toLowerCase() === host.toLowerCase();
-
-          if (!isDowngradeOfAppUrlHost) {
-            if (proto === 'https' || isLoopbackHost(hostName)) {
-              allowedOrigins.add(`${proto}://${host}`.toLowerCase());
+        if (hostName && isLoopbackHost(hostName)) {
+          const loopbackHttp = isValidHttpUrl(`http://${host}`);
+          const loopbackHttps = isValidHttpUrl(`https://${host}`);
+          if (loopbackHttps) {
+            allowedOrigins.add(loopbackHttps.origin.toLowerCase());
+          }
+          if (loopbackHttp) {
+            const isDowngradeOfAppUrlHost =
+              parsedAppUrl?.protocol === 'https:' &&
+              parsedAppUrl.origin.toLowerCase() === `https://${loopbackHttp.host.toLowerCase()}`;
+            if (!isDowngradeOfAppUrlHost) {
+              allowedOrigins.add(loopbackHttp.origin.toLowerCase());
             }
           }
         }

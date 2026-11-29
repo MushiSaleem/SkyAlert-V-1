@@ -12,7 +12,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server.js';
-import { parseTrustProxySetting } from '../src/server/auth.js';
+import { parseTrustedOrigins, parseTrustProxySetting } from '../src/server/auth.js';
 import { isBlockedIp, safeOutboundHttpsRequest, validateOutboundUrl } from '../src/server/ssrf.js';
 import { maskSecret, redactDaemonConfig, stripSecretsForDisk } from '../src/server/redaction.js';
 import { ConfigUpdateSchema } from '../src/server/schemas.js';
@@ -1642,3 +1642,929 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
     expect(adminConfigHtml).toContain('Test Ping');
   });
 });
+
+describe('Stage 1.3.1 Targeted Security & Concurrency Remediation Tests (D1, D2, D3, D4)', () => {
+  const ADMIN_PASS = 'Admin-Strong-Pass-2026!';
+  const OP_PASS = 'Operator-Strong-Pass-2026!';
+  const VIEW_PASS = 'Viewer-Strong-Pass-2026!';
+  const SESSION_SECRET = 'stage1-3-1-session-secret-minimum-32-chars!!';
+
+  let lookupSpy: ReturnType<typeof vi.spyOn>;
+  const cleanupCallbacks: Array<() => void> = [];
+
+  beforeEach(() => {
+    lookupSpy = vi.spyOn(dns.promises, 'lookup').mockImplementation(async () => {
+      return [{ address: '52.114.76.1', family: 4 }] as never;
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    lookupSpy.mockRestore();
+    while (cleanupCallbacks.length > 0) {
+      cleanupCallbacks.pop()?.();
+    }
+  });
+
+  function buildRealApp(overrides: Parameters<typeof createApp>[0] = {}) {
+    const created = createApp({
+      adminPasscode: ADMIN_PASS,
+      operatorPasscode: OP_PASS,
+      viewerPasscode: VIEW_PASS,
+      sessionSecret: SESSION_SECRET,
+      enableAutoPolling: false,
+      resetStateOnCreate: true,
+      skipDiskConfig: true,
+      ...overrides,
+    });
+    cleanupCallbacks.push(created.stopTimers);
+    return created;
+  }
+
+  it('D1: propagates AbortSignal across real processLiveFeedScan lifecycle and prevents post-timeout mutations, SSE broadcasts, or dispatches', async () => {
+    const outboundMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      bodyText: '1',
+    }));
+
+    const { app } = buildRealApp({
+      pollTimeoutMs: 90,
+      outboundRequestFn: outboundMock as unknown as typeof safeOutboundHttpsRequest,
+    });
+
+    const adminToken = await loginAs(app, ADMIN_PASS, 'admin');
+    const opToken = await loginAs(app, OP_PASS, 'operator');
+
+    // Configure real webhook + autoDispatchTeams so a leaked candidate would hit outboundMock
+    const cfgRes = await postWithCsrf(request(app), '/api/system/config', adminToken).send({
+      teamsEnabled: true,
+      autoDispatchTeams: true,
+      msTeamsWebhookUrl: 'https://contoso.webhook.office.com/webhookb2/tenant/IncomingWebhook/d1test',
+    });
+    expect(cfgRes.status).toBe(200);
+
+    // Stub global fetch so FAA returns a severe Ground Stop candidate, while FlightAware hangs past pollTimeoutMs
+    // WITHOUT listening to AbortSignal (proving downstream checkpoints still block mutation after promise settles)
+    let delayedResolve!: (res: globalThis.Response) => void;
+    let pollPhase: 'slow' | 'fast' = 'slow';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | globalThis.Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (pollPhase === 'slow' && url.includes('nasstatus.faa.gov')) {
+          return new Response(
+            `<AIRPORT_STATUS_INFORMATION><Ground_Stop_List><Program><ARPT>JFK</ARPT><Reason>ATC Radar</Reason><End_Time>23:00Z</End_Time></Program></Ground_Stop_List></AIRPORT_STATUS_INFORMATION>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+        if (pollPhase === 'slow' && url.includes('flightaware.com')) {
+          return await new Promise<globalThis.Response>((resolve) => {
+            delayedResolve = resolve;
+          });
+        }
+        return new Response('', { status: 404 });
+      })
+    );
+
+    const server = app.listen(0);
+    let capturedSse = '';
+    let sseReq: http.ClientRequest | null = null;
+    try {
+      const port = (server.address() as AddressInfo).port;
+      sseReq = await new Promise<http.ClientRequest>((resolve, reject) => {
+        const r = http.get(
+          `http://127.0.0.1:${port}/api/stream`,
+          { headers: { Authorization: `Bearer ${adminToken}` } },
+          (res) => {
+            res.on('data', (chunk) => {
+              capturedSse += chunk.toString('utf-8');
+              if (capturedSse.includes('event: INIT')) resolve(r);
+            });
+          }
+        );
+        r.on('error', reject);
+      });
+
+      const sseStartLen = capturedSse.length;
+
+      // Trigger real poll -> hits 90ms watchdog -> 504
+      const pollRes = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(pollRes.status).toBe(504);
+      expect(pollRes.body.error).toMatch(/watchdog timeout/i);
+
+      // Now let the delayed upstream FlightAware promise settle with live counts AFTER timeout
+      delayedResolve(
+        new Response('Total delays today: 450 Total cancellations today: 85', {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain' },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Verify zero downstream mutations, zero SSE events, zero Teams/WhatsApp dispatches
+      const sysAfter = await request(app).get('/api/system').set('Authorization', `Bearer ${adminToken}`);
+      expect(sysAfter.status).toBe(200);
+      expect(sysAfter.body.newsItems).toHaveLength(0);
+      expect(outboundMock).not.toHaveBeenCalled();
+
+      const sseDelta = capturedSse.slice(sseStartLen);
+      expect(sseDelta).not.toContain('NEW_ITEM');
+      expect(sseDelta).not.toContain('ITEM_UPDATED');
+      expect(sseDelta).not.toContain('ITEM_AUTO_REMOVED');
+
+      // Lock must now be cleanly released for subsequent polls
+      pollPhase = 'fast';
+      const nextPoll = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(nextPoll.status).toBe(200);
+    } finally {
+      sseReq?.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('D3: system reset increments scanGeneration, cancels in-flight scans, prevents stale commits/dispatches/SSE, and allows subsequent scans', async () => {
+    const outboundMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      bodyText: '1',
+    }));
+
+    const { app, stopTimers } = buildRealApp({
+      pollTimeoutMs: 5000,
+      outboundRequestFn: outboundMock as unknown as typeof safeOutboundHttpsRequest,
+    });
+
+    const adminToken = await loginAs(app, ADMIN_PASS, 'admin');
+    const opToken = await loginAs(app, OP_PASS, 'operator');
+
+    await postWithCsrf(request(app), '/api/system/config', adminToken).send({
+      teamsEnabled: true,
+      autoDispatchTeams: true,
+      msTeamsWebhookUrl: 'https://contoso.webhook.office.com/webhookb2/tenant/IncomingWebhook/d3test',
+    });
+
+    // Seed pre-reset incident
+    const seeded = await postWithCsrf(request(app), '/api/system/ingest', opToken).send({
+      headline: 'Pre-reset airport runway closure at LAX',
+      category: 'INFRASTRUCTURE',
+    });
+    expect(seeded.status).toBe(200);
+    outboundMock.mockClear();
+
+    let scan1Mode: 'scan1_wait' | 'scan2_clean' = 'scan1_wait';
+    let signalUsgsReached!: () => void;
+    const usgsReached = new Promise<void>((resolve) => {
+      signalUsgsReached = resolve;
+    });
+    let releaseStaleScan1!: (res: globalThis.Response) => void;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | globalThis.Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (scan1Mode === 'scan1_wait') {
+          if (url.includes('nasstatus.faa.gov')) {
+            return new Response(
+              `<AIRPORT_STATUS_INFORMATION><Ground_Stop_List><Program><ARPT>ORD</ARPT><Reason>Snowstorm</Reason></Program></Ground_Stop_List></AIRPORT_STATUS_INFORMATION>`,
+              { status: 200, headers: { 'Content-Type': 'application/xml' } }
+            );
+          }
+          if (url.includes('earthquake.usgs.gov')) {
+            signalUsgsReached();
+            return await new Promise<globalThis.Response>((resolve) => {
+              releaseStaleScan1 = resolve;
+            });
+          }
+          return new Response('', { status: 404 });
+        }
+
+        // Scan 2 returns a fresh BOS ground stop
+        if (url.includes('nasstatus.faa.gov')) {
+          return new Response(
+            `<AIRPORT_STATUS_INFORMATION><Ground_Stop_List><Program><ARPT>BOS</ARPT><Reason>Fog</Reason></Program></Ground_Stop_List></AIRPORT_STATUS_INFORMATION>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+        return new Response('', { status: 404 });
+      })
+    );
+
+    const server = app.listen(0);
+    let capturedSse = '';
+    let sseReq: http.ClientRequest | null = null;
+    try {
+      const port = (server.address() as AddressInfo).port;
+      sseReq = await new Promise<http.ClientRequest>((resolve, reject) => {
+        const r = http.get(
+          `http://127.0.0.1:${port}/api/stream`,
+          { headers: { Authorization: `Bearer ${adminToken}` } },
+          (res) => {
+            res.on('data', (chunk) => {
+              capturedSse += chunk.toString('utf-8');
+              if (capturedSse.includes('event: INIT')) resolve(r);
+            });
+          }
+        );
+        r.on('error', reject);
+      });
+
+      // Start Scan 1 and wait until it is mid-flight inside pollLiveAviationFeeds
+      const scan1Promise = postWithCsrf(request(app), '/api/system/trigger-poll', opToken)
+        .send({})
+        .then((r) => r);
+      await usgsReached;
+
+      // Reset system while Scan 1 is paused mid-flight
+      const resetRes = await postWithCsrf(request(app), '/api/system/reset', adminToken).send({});
+      expect(resetRes.status).toBe(200);
+      expect(resetRes.body.count).toBe(0);
+
+      const deadline = Date.now() + 500;
+      while (!capturedSse.includes('event: RESET') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const sseIndexAtReset = capturedSse.indexOf('event: RESET');
+      expect(sseIndexAtReset).toBeGreaterThan(-1);
+
+      // Release stale Scan 1's blocked fetch -> must fail cleanly as cancelled (409) without mutating anything
+      releaseStaleScan1(new Response('{"features":[]}', { status: 200 }));
+      const scan1Outcome = await scan1Promise;
+      expect(scan1Outcome.status).toBe(409);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const sysPostReset = await request(app).get('/api/system').set('Authorization', `Bearer ${adminToken}`);
+      expect(sysPostReset.status).toBe(200);
+      expect(sysPostReset.body.newsItems).toHaveLength(0);
+      expect(outboundMock).not.toHaveBeenCalled();
+
+      const sseAfterReset = capturedSse.slice(sseIndexAtReset);
+      expect(sseAfterReset).not.toContain('ORD');
+      expect(sseAfterReset).not.toContain('NEW_ITEM');
+
+      // Scan 2 after reset operates normally
+      scan1Mode = 'scan2_clean';
+      const scan2Res = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(scan2Res.status).toBe(200);
+      expect(scan2Res.body.newItemsCount).toBe(1);
+      expect(scan2Res.body.item.headline).toContain('BOS');
+      expect(outboundMock).toHaveBeenCalledTimes(1);
+    } finally {
+      sseReq?.destroy();
+      stopTimers();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('D2: enforces strict origin allowlisting across all 9 non-production, proxy, explicit SKYALERT_TRUSTED_ORIGINS, and production cases', async () => {
+    // parseTrustedOrigins rejects unsafe or malformed entries
+    expect(() => parseTrustedOrigins('https://*.example.com')).toThrow(/wildcards/i);
+    expect(() => parseTrustedOrigins('https://user:pass@preview.example.com')).toThrow(/credentials/i);
+    expect(() => parseTrustedOrigins('https://preview.example.com/path')).toThrow(/paths/i);
+    expect(() => parseTrustedOrigins('https://preview.example.com?foo=1')).toThrow(/paths|query/i);
+    expect(() => parseTrustedOrigins('https://preview.example.com#frag')).toThrow(/paths|fragments/i);
+    expect(() => parseTrustedOrigins('http://remote.example.com')).toThrow(/remote http/i);
+    expect(() => parseTrustedOrigins('not-a-valid-url')).toThrow(/valid http/i);
+    expect(() =>
+      createApp({
+        nodeEnv: 'development',
+        trustedOrigins: 'https://*.bad.example',
+        enableAutoPolling: false,
+        skipDiskConfig: true,
+      })
+    ).toThrow(/wildcards/i);
+
+    // Non-production app with HTTPS APP_URL and NO SKYALERT_TRUSTED_ORIGINS
+    const nonProd = buildRealApp({
+      nodeEnv: 'development',
+      appUrl: 'https://ais-dev-preview.example.com',
+      authRateLimitMax: 50,
+    });
+    const devToken = await (async () => {
+      const loginRes = await request(nonProd.app)
+        .post('/api/auth/login')
+        .set('Origin', 'https://ais-dev-preview.example.com')
+        .set('X-Requested-With', 'SkyAlert-UI')
+        .send({ username: 'admin', passcode: ADMIN_PASS });
+      expect(loginRes.status).toBe(200);
+      return loginRes.body.token as string;
+    })();
+
+    // Case 1: Existing configured APP_URL is accepted
+    expect(
+      (
+        await request(nonProd.app)
+          .post('/api/system/config')
+          .set('Host', 'ais-dev-preview.example.com')
+          .set('Origin', 'https://ais-dev-preview.example.com')
+          .set('X-Requested-With', 'SkyAlert-UI')
+          .set('Authorization', `Bearer ${devToken}`)
+          .send({ systemArmed: true })
+      ).status
+    ).toBe(200);
+
+    // Case 2: Local HTTP loopback origins accepted in non-prod even when APP_URL uses HTTPS
+    for (const [hostHdr, originHdr] of [
+      ['localhost:3000', 'http://localhost:3000'],
+      ['127.0.0.1:45123', 'http://127.0.0.1:45123'],
+      ['[::1]:3000', 'http://[::1]:3000'],
+    ]) {
+      const res = await request(nonProd.app)
+        .post('/api/system/config')
+        .set('Host', hostHdr)
+        .set('Origin', originHdr)
+        .set('X-Requested-With', 'SkyAlert-UI')
+        .set('Authorization', `Bearer ${devToken}`)
+        .send({ systemArmed: true });
+      expect(res.status, `Expected HTTP loopback ${originHdr} to pass`).toBe(200);
+    }
+
+    // Case 3: Local HTTPS loopback origins accepted in non-production
+    for (const [hostHdr, originHdr] of [
+      ['localhost:3000', 'https://localhost:3000'],
+      ['127.0.0.1:8443', 'https://127.0.0.1:8443'],
+    ]) {
+      const res = await request(nonProd.app)
+        .post('/api/system/config')
+        .set('Host', hostHdr)
+        .set('Origin', originHdr)
+        .set('X-Requested-With', 'SkyAlert-UI')
+        .set('Authorization', `Bearer ${devToken}`)
+        .send({ systemArmed: true });
+      expect(res.status, `Expected HTTPS loopback ${originHdr} to pass`).toBe(200);
+    }
+
+    // Case 4: Arbitrary remote HTTPS Host + matching Origin rejected unless explicitly allowlisted
+    const remoteHttpsHostMatch = await request(nonProd.app)
+      .post('/api/system/config')
+      .set('Host', 'evil.attacker.example')
+      .set('Origin', 'https://evil.attacker.example')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .set('Authorization', `Bearer ${devToken}`)
+      .send({ systemArmed: false });
+    expect(remoteHttpsHostMatch.status).toBe(403);
+
+    // Case 5: Arbitrary X-Forwarded-Host rejected when trustProxy is disabled
+    const spoofedNoProxy = await request(nonProd.app)
+      .post('/api/system/config')
+      .set('Host', 'localhost:3000')
+      .set('X-Forwarded-Host', 'proxy.attacker.example')
+      .set('X-Forwarded-Proto', 'https')
+      .set('Origin', 'https://proxy.attacker.example')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .set('Authorization', `Bearer ${devToken}`)
+      .send({ systemArmed: false });
+    expect(spoofedNoProxy.status).toBe(403);
+
+    // Case 6: When trustProxy IS enabled, arbitrary forwarded origins are STILL rejected unless in SKYALERT_TRUSTED_ORIGINS
+    const nonProdWithProxy = buildRealApp({
+      nodeEnv: 'development',
+      appUrl: 'https://ais-dev-preview.example.com',
+      trustProxy: 1,
+      trustedOrigins: 'https://preview-allowed.example.com,https://staging.example.com:8443',
+      authRateLimitMax: 50,
+    });
+    const proxyAdmin = await request(nonProdWithProxy.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://ais-dev-preview.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: ADMIN_PASS });
+    expect(proxyAdmin.status).toBe(200);
+    const proxyToken = proxyAdmin.body.token as string;
+
+    const arbitraryForwardedOrigin = await request(nonProdWithProxy.app)
+      .post('/api/system/config')
+      .set('Host', 'localhost:3000')
+      .set('X-Forwarded-Host', 'unlisted-proxy.example.com')
+      .set('X-Forwarded-Proto', 'https')
+      .set('Origin', 'https://unlisted-proxy.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .set('Authorization', `Bearer ${proxyToken}`)
+      .send({ systemArmed: false });
+    expect(arbitraryForwardedOrigin.status).toBe(403);
+
+    const explicitTrustedOrigin = await request(nonProdWithProxy.app)
+      .post('/api/system/config')
+      .set('Host', 'localhost:3000')
+      .set('X-Forwarded-Host', 'preview-allowed.example.com')
+      .set('X-Forwarded-Proto', 'https')
+      .set('Origin', 'https://preview-allowed.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .set('Authorization', `Bearer ${proxyToken}`)
+      .send({ systemArmed: true });
+    expect(explicitTrustedOrigin.status).toBe(200);
+
+    // Case 7, 8, 9: Production mode enforces canonical APP_URL ONLY (rejects mismatched, loopback, trustedOrigins, & HTTP downgrade)
+    const prod = buildRealApp({
+      nodeEnv: 'production',
+      appUrl: 'https://skyalert.example.com',
+      trustedOrigins: 'https://preview-allowed.example.com',
+      trustProxy: 1,
+      operatorPasscode: '',
+      viewerPasscode: '',
+    });
+    const prodLogin = await request(prod.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://skyalert.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: ADMIN_PASS });
+    expect(prodLogin.status).toBe(200);
+    const prodToken = prodLogin.body.token as string;
+
+    // Case 7: Production canonical APP_URL accepted
+    expect(
+      (
+        await request(prod.app)
+          .post('/api/system/config')
+          .set('Origin', 'https://skyalert.example.com')
+          .set('X-Requested-With', 'SkyAlert-UI')
+          .set('Authorization', `Bearer ${prodToken}`)
+          .send({ systemArmed: true })
+      ).status
+    ).toBe(200);
+
+    // Case 8: Production rejects mismatched origins (including SKYALERT_TRUSTED_ORIGINS & https://localhost:3000)
+    expect(
+      (
+        await request(prod.app)
+          .post('/api/system/config')
+          .set('Host', 'preview-allowed.example.com')
+          .set('Origin', 'https://preview-allowed.example.com')
+          .set('X-Requested-With', 'SkyAlert-UI')
+          .set('Authorization', `Bearer ${prodToken}`)
+          .send({ systemArmed: false })
+      ).status
+    ).toBe(403);
+
+    expect(
+      (
+        await request(prod.app)
+          .post('/api/system/config')
+          .set('Host', 'localhost:3000')
+          .set('Origin', 'https://localhost:3000')
+          .set('X-Requested-With', 'SkyAlert-UI')
+          .set('Authorization', `Bearer ${prodToken}`)
+          .send({ systemArmed: false })
+      ).status
+    ).toBe(403);
+
+    // Case 9: Production rejects HTTP downgrade
+    expect(
+      (
+        await request(prod.app)
+          .post('/api/system/config')
+          .set('Host', 'skyalert.example.com')
+          .set('Origin', 'http://skyalert.example.com')
+          .set('X-Requested-With', 'SkyAlert-UI')
+          .set('Authorization', `Bearer ${prodToken}`)
+          .send({ systemArmed: false })
+      ).status
+    ).toBe(403);
+  });
+
+  it('D4: enforces absolute wall-clock deadline against slow-drip response bodies and destroys socket cleanly', async () => {
+    const { key, cert } = createSelfSignedSanCert();
+    let serverSocketClosed = false;
+    let dripTimer: NodeJS.Timeout | null = null;
+
+    const server = https.createServer({ key, cert }, (req, res) => {
+      if (req.url === '/slow-drip') {
+        req.socket.on('close', () => {
+          serverSocketClosed = true;
+          if (dripTimer) {
+            clearInterval(dripTimer);
+            dripTimer = null;
+          }
+        });
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        let count = 0;
+        // Send a tiny chunk every 20ms (faster than timeoutMs=120ms so inactivity timer alone would keep resetting)
+        dripTimer = setInterval(() => {
+          count++;
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`chunk-${count}\n`);
+          }
+          if (count >= 25 && dripTimer) {
+            clearInterval(dripTimer);
+            dripTimer = null;
+            res.end();
+          }
+        }, 20);
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const localPort = (server.address() as AddressInfo).port;
+    const tcpIntercept = interceptPinnedTcpToLocalServer(localPort);
+
+    try {
+      const publicLookup = async () => [{ address: '52.114.76.1', family: 4 }];
+      const started = Date.now();
+      await expect(
+        safeOutboundHttpsRequest('https://relay.example.com/slow-drip', {
+          method: 'GET',
+          purpose: 'WHATSAPP_WEBHOOK',
+          timeoutMs: 120,
+          lookupFn: publicLookup,
+          ca: cert,
+        })
+      ).rejects.toThrow(/timed out/i);
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeLessThan(350);
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect(serverSocketClosed).toBe(true);
+
+      // Also verify external AbortSignal cancels an active outbound request promptly
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new Error('Caller aborted request')), 45);
+      await expect(
+        safeOutboundHttpsRequest('https://relay.example.com/slow-drip', {
+          method: 'GET',
+          purpose: 'WHATSAPP_WEBHOOK',
+          timeoutMs: 2000,
+          signal: ac.signal,
+          lookupFn: publicLookup,
+          ca: cert,
+        })
+      ).rejects.toThrow(/aborted/i);
+    } finally {
+      if (dripTimer) clearInterval(dripTimer);
+      tcpIntercept.restore();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe('Stage 1.3.3 D1 State-Consistency Regression Tests', () => {
+  const ADMIN_PASS = 'Admin-Strong-Pass-2026!';
+  const OP_PASS = 'Operator-Strong-Pass-2026!';
+  const VIEW_PASS = 'Viewer-Strong-Pass-2026!';
+  const SESSION_SECRET = 'stage1-3-3-session-secret-minimum-32-chars!!';
+
+  let lookupSpy: ReturnType<typeof vi.spyOn>;
+  const cleanupCallbacks: Array<() => void> = [];
+
+  beforeEach(() => {
+    lookupSpy = vi.spyOn(dns.promises, 'lookup').mockImplementation(async () => {
+      return [{ address: '52.114.76.1', family: 4 }] as never;
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    lookupSpy.mockRestore();
+    while (cleanupCallbacks.length > 0) {
+      cleanupCallbacks.pop()?.();
+    }
+  });
+
+  function buildRealApp(overrides: Parameters<typeof createApp>[0] = {}) {
+    const created = createApp({
+      adminPasscode: ADMIN_PASS,
+      operatorPasscode: OP_PASS,
+      viewerPasscode: VIEW_PASS,
+      sessionSecret: SESSION_SECRET,
+      enableAutoPolling: false,
+      resetStateOnCreate: true,
+      skipDiskConfig: true,
+      ...overrides,
+    });
+    cleanupCallbacks.push(created.stopTimers);
+    return created;
+  }
+
+  it('D1-A: timeout during autoDispatchItemChannels leaves zero uncommitted trackedIncidents, preserves newsItems consistency, and recovers without false deduplication', async () => {
+    let outboundPhase: 'hang' | 'fast' = 'hang';
+    let releaseHungOutbound!: (res: { ok: boolean; status: number; bodyText: string }) => void;
+    let capturedAbortSignal: AbortSignal | undefined;
+
+    const outboundMock = vi.fn(
+      async (_url: string, opts: { signal?: AbortSignal }) => {
+        if (outboundPhase === 'hang') {
+          capturedAbortSignal = opts.signal;
+          return await new Promise<{ ok: boolean; status: number; bodyText: string }>((resolve) => {
+            releaseHungOutbound = resolve;
+          });
+        }
+        return { ok: true, status: 200, bodyText: '1' };
+      }
+    );
+
+    const { app, getTrackedIncidentsSnapshot } = buildRealApp({
+      pollTimeoutMs: 90,
+      outboundRequestFn: outboundMock as unknown as typeof safeOutboundHttpsRequest,
+    });
+
+    const adminToken = await loginAs(app, ADMIN_PASS, 'admin');
+    const opToken = await loginAs(app, OP_PASS, 'operator');
+
+    const cfgRes = await postWithCsrf(request(app), '/api/system/config', adminToken).send({
+      teamsEnabled: true,
+      autoDispatchTeams: true,
+      dedupEnabled: true,
+      msTeamsWebhookUrl: 'https://contoso.webhook.office.com/webhookb2/tenant/IncomingWebhook/d1a',
+    });
+    expect(cfgRes.status).toBe(200);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | globalThis.Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('nasstatus.faa.gov')) {
+          return new Response(
+            `<AIRPORT_STATUS_INFORMATION><Ground_Stop_List><Program><ARPT>JFK</ARPT><Reason>ATC Equipment</Reason><End_Time>23:30Z</End_Time></Program></Ground_Stop_List></AIRPORT_STATUS_INFORMATION>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+        return new Response('', { status: 404 });
+      })
+    );
+
+    const server = app.listen(0);
+    let capturedSse = '';
+    let sseReq: http.ClientRequest | null = null;
+    try {
+      const port = (server.address() as AddressInfo).port;
+      sseReq = await new Promise<http.ClientRequest>((resolve, reject) => {
+        const r = http.get(
+          `http://127.0.0.1:${port}/api/stream`,
+          { headers: { Authorization: `Bearer ${adminToken}` } },
+          (res) => {
+            res.on('data', (chunk) => {
+              capturedSse += chunk.toString('utf-8');
+              if (capturedSse.includes('event: INIT')) resolve(r);
+            });
+          }
+        );
+        r.on('error', reject);
+      });
+
+      const sseStartLen = capturedSse.length;
+
+      // Poll 1: reaches autoDispatchItemChannels -> hangs on outbound Teams -> watchdog triggers 504
+      const poll1 = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(poll1.status).toBe(504);
+      expect(poll1.body.error).toMatch(/watchdog timeout/i);
+      expect(outboundMock).toHaveBeenCalledTimes(1);
+      expect(capturedAbortSignal?.aborted).toBe(true);
+
+      // Even before and after the hung outbound promise resolves late, zero uncommitted state exists
+      expect(getTrackedIncidentsSnapshot()).toHaveLength(0);
+
+      releaseHungOutbound({ ok: true, status: 200, bodyText: '1' });
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(getTrackedIncidentsSnapshot()).toHaveLength(0);
+      const sysAfterTimeout = await request(app).get('/api/system').set('Authorization', `Bearer ${adminToken}`);
+      expect(sysAfterTimeout.status).toBe(200);
+      expect(sysAfterTimeout.body.newsItems).toHaveLength(0);
+
+      const sseDeltaAfterTimeout = capturedSse.slice(sseStartLen);
+      expect(sseDeltaAfterTimeout).not.toContain('NEW_ITEM');
+      expect(sseDeltaAfterTimeout).not.toContain('ITEM_UPDATED');
+
+      // Poll 2: outbound recovers -> incident is NOT falsely suppressed by dedupEnabled and commits atomically
+      outboundPhase = 'fast';
+      const poll2 = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(poll2.status).toBe(200);
+      expect(poll2.body.newItemsCount).toBe(1);
+      expect(poll2.body.item.headline).toContain('JFK');
+      expect(poll2.body.item.isDuplicateDropped).toBe(false);
+      expect(poll2.body.item.teamsDispatch.dispatched).toBe(true);
+      expect(outboundMock).toHaveBeenCalledTimes(2);
+
+      const sysAfterRecovery = await request(app).get('/api/system').set('Authorization', `Bearer ${adminToken}`);
+      expect(sysAfterRecovery.body.newsItems).toHaveLength(1);
+      const trackedAfterRecovery = getTrackedIncidentsSnapshot();
+      expect(trackedAfterRecovery).toHaveLength(1);
+      expect(trackedAfterRecovery[0].fingerprint).toBe('FEED_FAA_NAS:GS:JFK');
+      expect(trackedAfterRecovery[0].lastSeverity).toBe('HIGH');
+      expect(trackedAfterRecovery[0].count).toBe(1);
+
+      // Poll 3: existing deduplication still suppresses repeat notifications for the now-committed incident
+      const poll3 = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(poll3.status).toBe(200);
+      expect(poll3.body.newItemsCount).toBe(0);
+      expect(outboundMock).toHaveBeenCalledTimes(2);
+      expect(getTrackedIncidentsSnapshot()[0].count).toBe(2);
+    } finally {
+      sseReq?.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('D1-A2: partial dispatch (Teams succeeds, WhatsApp times out) aborts cleanly without committing trackedIncidents and allows recovery scan', async () => {
+    let waPhase: 'hang' | 'fast' = 'hang';
+    let releaseHungWa!: (res: { ok: boolean; status: number; bodyText: string }) => void;
+
+    const outboundMock = vi.fn(async (_url: string, opts: { purpose: string }) => {
+      if (opts.purpose === 'WHATSAPP_WEBHOOK' && waPhase === 'hang') {
+        return await new Promise<{ ok: boolean; status: number; bodyText: string }>((resolve) => {
+          releaseHungWa = resolve;
+        });
+      }
+      return { ok: true, status: 200, bodyText: '1' };
+    });
+
+    const { app, getTrackedIncidentsSnapshot } = buildRealApp({
+      pollTimeoutMs: 90,
+      outboundRequestFn: outboundMock as unknown as typeof safeOutboundHttpsRequest,
+    });
+
+    const adminToken = await loginAs(app, ADMIN_PASS, 'admin');
+    const opToken = await loginAs(app, OP_PASS, 'operator');
+
+    const cfgRes = await postWithCsrf(request(app), '/api/system/config', adminToken).send({
+      teamsEnabled: true,
+      autoDispatchTeams: true,
+      msTeamsWebhookUrl: 'https://contoso.webhook.office.com/webhookb2/tenant/IncomingWebhook/partial',
+      whatsAppEnabled: true,
+      autoDispatchWhatsApp: true,
+      whatsAppMethod: 'WEBHOOK',
+      whatsAppPhone: '+14155552671',
+      whatsAppCustomWebhookUrl: 'https://relay.example.com/wa-partial',
+      dedupEnabled: true,
+    });
+    expect(cfgRes.status).toBe(200);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | globalThis.Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('nasstatus.faa.gov')) {
+          return new Response(
+            `<AIRPORT_STATUS_INFORMATION><Ground_Stop_List><Program><ARPT>ORD</ARPT><Reason>Thunderstorms</Reason></Program></Ground_Stop_List></AIRPORT_STATUS_INFORMATION>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+        return new Response('', { status: 404 });
+      })
+    );
+
+    const poll1 = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+    expect(poll1.status).toBe(504);
+
+    // Teams was sent before WhatsApp hung, but local trackedIncidents & newsItems must remain uncommitted
+    expect(outboundMock).toHaveBeenCalledTimes(2);
+    releaseHungWa({ ok: true, status: 200, bodyText: '1' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(getTrackedIncidentsSnapshot()).toHaveLength(0);
+    const sysAfterPartial = await request(app).get('/api/system').set('Authorization', `Bearer ${adminToken}`);
+    expect(sysAfterPartial.body.newsItems).toHaveLength(0);
+
+    // Recovery scan commits both newsItems and trackedIncidents and delivers WhatsApp as well
+    waPhase = 'fast';
+    const poll2 = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+    expect(poll2.status).toBe(200);
+    expect(poll2.body.newItemsCount).toBe(1);
+    expect(poll2.body.item.teamsDispatch.dispatched).toBe(true);
+    expect(poll2.body.item.whatsAppDispatch.dispatched).toBe(true);
+    expect(getTrackedIncidentsSnapshot()).toHaveLength(1);
+    expect(getTrackedIncidentsSnapshot()[0].fingerprint).toBe('FEED_FAA_NAS:GS:ORD');
+  });
+
+  it('D1-B: timeout during Gemini evaluation propagates cancellation, prevents trackedIncidents/newsItems/dispatch mutations, and recovers on subsequent scan', async () => {
+    let geminiPhase: 'hang' | 'fast' = 'hang';
+    let releaseHungGemini!: (val: { text?: string }) => void;
+
+    const outboundMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      bodyText: '1',
+    }));
+
+    const geminiMock = vi.fn(async () => {
+      if (geminiPhase === 'hang') {
+        return await new Promise<{ text?: string }>((resolve) => {
+          releaseHungGemini = resolve;
+        });
+      }
+      return {
+        text: JSON.stringify({
+          severity: 'CRITICAL',
+          priorityScore: 94,
+          estimatedDelayedFlights: 620,
+          estimatedCancelledFlights: 140,
+          avgDelayMinutes: 135,
+          impactedAirports: ['LHR', 'CDG'],
+          impactedFIRs: ['EGTT London FIR', 'LFFF Paris FIR'],
+          primaryCorridors: ['North Atlantic Trunk'],
+          recommendedAction: 'Hold departures and refile clear of closed airspace.',
+          notamCode: 'IATA-CLOSURE-01',
+        }),
+      };
+    });
+
+    const { app, getTrackedIncidentsSnapshot } = buildRealApp({
+      pollTimeoutMs: 90,
+      outboundRequestFn: outboundMock as unknown as typeof safeOutboundHttpsRequest,
+      geminiGenerateContentFn: geminiMock,
+    });
+
+    const adminToken = await loginAs(app, ADMIN_PASS, 'admin');
+    const opToken = await loginAs(app, OP_PASS, 'operator');
+
+    const cfgRes = await postWithCsrf(request(app), '/api/system/config', adminToken).send({
+      teamsEnabled: true,
+      autoDispatchTeams: true,
+      dedupEnabled: true,
+      msTeamsWebhookUrl: 'https://contoso.webhook.office.com/webhookb2/tenant/IncomingWebhook/d1gemini',
+    });
+    expect(cfgRes.status).toBe(200);
+
+    // IATA pressroom feed does not set skipGemini=true, exercising the real Gemini evaluation path
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | globalThis.Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('iata.org/en/pressroom')) {
+          return new Response(
+            '<html><body><main>Emergency notice: Airspace closure affecting LHR and CDG departures immediately.</main></body></html>',
+            { status: 200, headers: { 'Content-Type': 'text/html' } }
+          );
+        }
+        return new Response('', { status: 404 });
+      })
+    );
+
+    const server = app.listen(0);
+    let capturedSse = '';
+    let sseReq: http.ClientRequest | null = null;
+    try {
+      const port = (server.address() as AddressInfo).port;
+      sseReq = await new Promise<http.ClientRequest>((resolve, reject) => {
+        const r = http.get(
+          `http://127.0.0.1:${port}/api/stream`,
+          { headers: { Authorization: `Bearer ${adminToken}` } },
+          (res) => {
+            res.on('data', (chunk) => {
+              capturedSse += chunk.toString('utf-8');
+              if (capturedSse.includes('event: INIT')) resolve(r);
+            });
+          }
+        );
+        r.on('error', reject);
+      });
+
+      const sseStartLen = capturedSse.length;
+
+      // Poll 1: Gemini hangs past watchdog -> HTTP 504
+      const poll1 = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(poll1.status).toBe(504);
+      expect(poll1.body.error).toMatch(/watchdog timeout/i);
+      expect(geminiMock).toHaveBeenCalledTimes(1);
+
+      // Even if the delayed Gemini call resolves late with CRITICAL JSON, cancellation prevents commit or dispatch
+      releaseHungGemini({
+        text: JSON.stringify({
+          severity: 'CRITICAL',
+          priorityScore: 95,
+          estimatedDelayedFlights: 800,
+          estimatedCancelledFlights: 200,
+          avgDelayMinutes: 150,
+          impactedAirports: ['LHR', 'CDG'],
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(outboundMock).not.toHaveBeenCalled();
+      expect(getTrackedIncidentsSnapshot()).toHaveLength(0);
+      const sysAfterTimeout = await request(app).get('/api/system').set('Authorization', `Bearer ${adminToken}`);
+      expect(sysAfterTimeout.body.newsItems).toHaveLength(0);
+
+      const sseDeltaAfterTimeout = capturedSse.slice(sseStartLen);
+      expect(sseDeltaAfterTimeout).not.toContain('NEW_ITEM');
+      expect(sseDeltaAfterTimeout).not.toContain('ITEM_UPDATED');
+
+      // Poll 2: Gemini recovers -> incident is evaluated, committed atomically, and dispatched
+      geminiPhase = 'fast';
+      const poll2 = await postWithCsrf(request(app), '/api/system/trigger-poll', opToken).send({});
+      expect(poll2.status).toBe(200);
+      expect(poll2.body.newItemsCount).toBe(1);
+      expect(poll2.body.item.severity).toBe('CRITICAL');
+      expect(poll2.body.item.teamsDispatch.dispatched).toBe(true);
+      expect(outboundMock).toHaveBeenCalledTimes(1);
+
+      const sysAfterRecovery = await request(app).get('/api/system').set('Authorization', `Bearer ${adminToken}`);
+      expect(sysAfterRecovery.body.newsItems).toHaveLength(1);
+      expect(getTrackedIncidentsSnapshot()).toHaveLength(1);
+      expect(getTrackedIncidentsSnapshot()[0].fingerprint).toBe('FEED_IATA_ALERTS:AIRSPACE_CLOSURE');
+      expect(getTrackedIncidentsSnapshot()[0].lastSeverity).toBe('CRITICAL');
+    } finally {
+      sseReq?.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+

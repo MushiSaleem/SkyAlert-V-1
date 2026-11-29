@@ -512,11 +512,55 @@ _SkyAlert Company Protected Line_`
   );
 }
 
+export class PollTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Live feed scan exceeded watchdog timeout (${timeoutMs}ms).`);
+    this.name = 'PollTimeoutError';
+  }
+}
+
+export class ScanCancelledError extends Error {
+  constructor(message = 'Live feed scan cancelled.') {
+    super(message);
+    this.name = 'ScanCancelledError';
+  }
+}
+
+let scanGeneration = 0;
+let isPollingInProgress = false;
+let activePollAbortController: AbortController | null = null;
+let activePollPromise: Promise<unknown> | null = null;
+
+function isScanCancelled(signal?: AbortSignal, expectedGeneration?: number): boolean {
+  if (signal?.aborted) return true;
+  if (expectedGeneration !== undefined && expectedGeneration !== scanGeneration) return true;
+  return false;
+}
+
+function throwIfScanCancelled(signal?: AbortSignal, expectedGeneration?: number, context?: string): void {
+  if (signal?.aborted) {
+    if (signal.reason instanceof Error) {
+      throw signal.reason;
+    }
+    throw new ScanCancelledError(context ? `Live feed scan cancelled (${context}).` : 'Live feed scan aborted.');
+  }
+  if (expectedGeneration !== undefined && expectedGeneration !== scanGeneration) {
+    throw new ScanCancelledError(
+      context
+        ? `Scan generation ${expectedGeneration} invalidated by reset at ${context}.`
+        : `Scan generation ${expectedGeneration} invalidated by system reset.`
+    );
+  }
+}
+
 async function dispatchToWhatsAppChannel(
   config: SystemDaemonConfig,
   item: IngestedNewsItem,
-  requestFn: typeof safeOutboundHttpsRequest = safeOutboundHttpsRequest
+  requestFn: typeof safeOutboundHttpsRequest = safeOutboundHttpsRequest,
+  dispatchControl?: { signal?: AbortSignal; generation?: number }
 ): Promise<WhatsAppDispatchReceipt> {
+  throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'whatsapp dispatch entry');
+
   const targetPhone = (config.whatsAppPhone || '').trim();
   const rawText = formatWhatsAppNotification(item);
   const now = new Date().toISOString();
@@ -584,6 +628,7 @@ async function dispatchToWhatsAppChannel(
     const openWaEndpoint = `${openWaBase}/api/sendText`;
 
     try {
+      throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'openwa pre-request');
       const response = await requestFn(openWaEndpoint, {
         method: 'POST',
         purpose: 'OPENWA',
@@ -597,7 +642,9 @@ async function dispatchToWhatsAppChannel(
           session: config.openWaSessionId || 'default',
         }),
         timeoutMs: 5000,
+        signal: dispatchControl?.signal,
       });
+      throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'openwa post-request');
 
       return {
         dispatched: response.ok,
@@ -611,6 +658,14 @@ async function dispatchToWhatsAppChannel(
           : `OpenWA API rejected request (HTTP ${response.status}).`,
       };
     } catch (err: unknown) {
+      if (
+        err instanceof ScanCancelledError ||
+        err instanceof PollTimeoutError ||
+        isScanCancelled(dispatchControl?.signal, dispatchControl?.generation)
+      ) {
+        throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'openwa catch');
+        throw err;
+      }
       const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
       logErrorOnce('openwa_err', `OpenWA dispatch failed: ${msg}`);
       return {
@@ -641,6 +696,7 @@ async function dispatchToWhatsAppChannel(
     }
 
     try {
+      throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'callmebot pre-request');
       const url = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(
         cleanPhone
       )}&text=${encodeURIComponent(rawText)}&apikey=${encodeURIComponent(apiKey)}`;
@@ -649,7 +705,9 @@ async function dispatchToWhatsAppChannel(
         method: 'GET',
         purpose: 'WHATSAPP_WEBHOOK',
         timeoutMs: 6000,
+        signal: dispatchControl?.signal,
       });
+      throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'callmebot post-request');
 
       return {
         dispatched: response.ok,
@@ -663,6 +721,14 @@ async function dispatchToWhatsAppChannel(
           : `CallMeBot HTTP ${response.status}: ${sanitizeSecretText(response.bodyText.slice(0, 100))}`,
       };
     } catch (err: unknown) {
+      if (
+        err instanceof ScanCancelledError ||
+        err instanceof PollTimeoutError ||
+        isScanCancelled(dispatchControl?.signal, dispatchControl?.generation)
+      ) {
+        throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'callmebot catch');
+        throw err;
+      }
       const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
       logErrorOnce('callmebot_err', `CallMeBot network error: ${msg}`);
       return {
@@ -693,6 +759,7 @@ async function dispatchToWhatsAppChannel(
     }
 
     try {
+      throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'wa webhook pre-request');
       const response = await requestFn(customWebhook, {
         method: 'POST',
         purpose: 'WHATSAPP_WEBHOOK',
@@ -705,7 +772,9 @@ async function dispatchToWhatsAppChannel(
           timestamp: now,
         }),
         timeoutMs: 6000,
+        signal: dispatchControl?.signal,
       });
+      throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'wa webhook post-request');
 
       return {
         dispatched: response.ok,
@@ -719,6 +788,14 @@ async function dispatchToWhatsAppChannel(
           : `Webhook rejected payload (HTTP ${response.status}).`,
       };
     } catch (err: unknown) {
+      if (
+        err instanceof ScanCancelledError ||
+        err instanceof PollTimeoutError ||
+        isScanCancelled(dispatchControl?.signal, dispatchControl?.generation)
+      ) {
+        throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'wa webhook catch');
+        throw err;
+      }
       const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
       logErrorOnce('wa_webhook_err', `WhatsApp Webhook error: ${msg}`);
       return {
@@ -821,8 +898,11 @@ if (process.env.GEMINI_API_KEY) {
 async function dispatchToMSTeamsChannel(
   webhookUrl: string,
   item: IngestedNewsItem,
-  requestFn: typeof safeOutboundHttpsRequest = safeOutboundHttpsRequest
+  requestFn: typeof safeOutboundHttpsRequest = safeOutboundHttpsRequest,
+  dispatchControl?: { signal?: AbortSignal; generation?: number }
 ): Promise<TeamsDispatchReceipt> {
+  throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'teams dispatch entry');
+
   if (!webhookUrl || !webhookUrl.trim()) {
     return {
       dispatched: false,
@@ -842,7 +922,9 @@ async function dispatchToMSTeamsChannel(
       headers: { 'Content-Type': 'application/json' },
       body: bodyStr,
       timeoutMs: 8000,
+      signal: dispatchControl?.signal,
     });
+    throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'teams dispatch post-request');
 
     const success = response.ok || response.status === 200 || response.status === 202;
 
@@ -858,6 +940,14 @@ async function dispatchToMSTeamsChannel(
       payloadSize: bodyStr.length,
     };
   } catch (err: unknown) {
+    if (
+      err instanceof ScanCancelledError ||
+      err instanceof PollTimeoutError ||
+      isScanCancelled(dispatchControl?.signal, dispatchControl?.generation)
+    ) {
+      throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'teams dispatch catch');
+      throw err;
+    }
     const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
     return {
       dispatched: false,
@@ -1561,6 +1651,35 @@ function evaluateWithHeuristics(
   };
 }
 
+export type GeminiGenerateContentFn = (params: {
+  model: string;
+  contents: string;
+  config?: { responseMimeType?: string };
+}) => Promise<{ text?: string }>;
+
+/**
+ * Commit point for trackedIncidents deduplication state.
+ * Must ONLY be invoked synchronously alongside committing `item` to `newsItems`
+ * after all awaited operations and `throwIfScanCancelled` checks have succeeded.
+ */
+function commitTrackedIncident(item: IngestedNewsItem): void {
+  const fingerprint = item.incidentFingerprint;
+  if (!fingerprint) return;
+  const existingIncident = trackedIncidents.get(fingerprint);
+  const isSeverityChanged = !existingIncident || existingIncident.lastSeverity !== item.severity;
+
+  if (!item.isFilteredOut && isSeverityChanged) {
+    trackedIncidents.set(fingerprint, {
+      fingerprint,
+      lastSeverity: item.severity,
+      lastNotifiedAt: new Date().toISOString(),
+      count: (existingIncident?.count || 0) + 1,
+    });
+  } else if (existingIncident) {
+    existingIncident.count++;
+  }
+}
+
 async function evaluateIncomingNews(
   headline: string,
   rawSummary: string,
@@ -1576,8 +1695,13 @@ async function evaluateIncomingNews(
     telemetrySource?: IngestedNewsItem['telemetrySource'];
     isManualEntry?: boolean;
     signal?: AbortSignal;
+    generation?: number;
+    outboundRequestFn?: typeof safeOutboundHttpsRequest;
+    geminiGenerateContentFn?: GeminiGenerateContentFn;
   }
 ): Promise<IngestedNewsItem> {
+  throwIfScanCancelled(options?.signal, options?.generation, 'evaluateIncomingNews entry');
+
   // 1. Deterministic heuristic evaluation + optional explicit feed overrides
   const heuristicEval = evaluateWithHeuristics(headline, rawSummary, sourceCategory);
   const evaluation: NewsEvaluationResult = {
@@ -1587,8 +1711,15 @@ async function evaluateIncomingNews(
 
   const nonDisruption = isNonDisruptionArticle(`${headline} — ${rawSummary}`);
 
+  const generateContentFn: GeminiGenerateContentFn | null =
+    options?.geminiGenerateContentFn ??
+    (ai
+      ? (params) => ai!.models.generateContent(params)
+      : null);
+
   // 2. Optional Gemini enrichment only for real unstructured disruption articles (never on PR noise or structured FAA/USGS/NHC feeds)
-  if (!nonDisruption && !options?.skipGemini && ai && Date.now() > geminiQuotaExhaustedUntil) {
+  if (!nonDisruption && !options?.skipGemini && generateContentFn && Date.now() > geminiQuotaExhaustedUntil) {
+    throwIfScanCancelled(options?.signal, options?.generation, 'pre-gemini');
     try {
       const prompt = `You are an automated aviation intelligence filter system.
 Analyze this incoming global news/disaster update to determine if it causes genuine airport or airspace delays.
@@ -1618,29 +1749,54 @@ Respond ONLY with valid JSON:
       const geminiTimeoutMs = 12_000;
       let geminiTimer: NodeJS.Timeout | null = null;
       const aiRes = await new Promise<{ text?: string }>((resolve, reject) => {
-        if (options?.signal?.aborted) {
-          reject(new Error('Gemini evaluation aborted before start.'));
+        let settled = false;
+        let onAbort: (() => void) | null = null;
+        const cleanup = () => {
+          if (geminiTimer) {
+            clearTimeout(geminiTimer);
+            geminiTimer = null;
+          }
+          if (onAbort && options?.signal) {
+            options.signal.removeEventListener('abort', onAbort);
+          }
+        };
+        const settleResolve = (val: { text?: string }) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(val);
+        };
+        const settleReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        onAbort = () =>
+          settleReject(
+            options?.signal?.reason instanceof Error
+              ? options.signal.reason
+              : new ScanCancelledError('Gemini evaluation aborted by scan watchdog or reset.')
+          );
+
+        if (isScanCancelled(options?.signal, options?.generation)) {
+          onAbort();
           return;
         }
-        const onAbort = () => reject(new Error('Gemini evaluation aborted by scan watchdog.'));
         options?.signal?.addEventListener('abort', onAbort, { once: true });
 
         geminiTimer = setTimeout(() => {
-          reject(new Error(`Gemini evaluation timed out after ${geminiTimeoutMs}ms.`));
+          settleReject(new Error(`Gemini evaluation timed out after ${geminiTimeoutMs}ms.`));
         }, geminiTimeoutMs);
 
-        ai!.models
-          .generateContent({
-            model: 'gemini-2.5-flash',
-            contents: prompt,
-            config: { responseMimeType: 'application/json' },
-          })
-          .then(resolve, reject)
-          .finally(() => {
-            if (geminiTimer) clearTimeout(geminiTimer);
-            options?.signal?.removeEventListener('abort', onAbort);
-          });
+        generateContentFn({
+          model: 'gemini-2.5-flash',
+          contents: prompt,
+          config: { responseMimeType: 'application/json' },
+        }).then(settleResolve, settleReject);
       });
+
+      throwIfScanCancelled(options?.signal, options?.generation, 'post-gemini');
 
       const parsed = JSON.parse(aiRes.text || '{}');
       if (parsed.priorityScore !== undefined) evaluation.priorityScore = parsed.priorityScore;
@@ -1654,6 +1810,14 @@ Respond ONLY with valid JSON:
       if (parsed.recommendedAction) evaluation.recommendedAction = parsed.recommendedAction;
       if (parsed.notamCode) evaluation.notamCode = parsed.notamCode;
     } catch (e: unknown) {
+      if (
+        e instanceof ScanCancelledError ||
+        e instanceof PollTimeoutError ||
+        isScanCancelled(options?.signal, options?.generation)
+      ) {
+        throwIfScanCancelled(options?.signal, options?.generation, 'gemini catch');
+        throw e;
+      }
       const errStr = String(e);
       if (errStr.includes('429') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('quota') || errStr.includes('Quota exceeded')) {
         geminiQuotaExhaustedUntil = Date.now() + 30 * 60 * 1000;
@@ -1661,6 +1825,8 @@ Respond ONLY with valid JSON:
       }
     }
   }
+
+  throwIfScanCancelled(options?.signal, options?.generation, 'pre-filter evaluation');
 
   // Hard guard: Non-disruption articles never escalate regardless of AI response
   if (nonDisruption) {
@@ -1691,22 +1857,11 @@ Respond ONLY with valid JSON:
 
   const itemId = `WIRE-2026-${effectiveSeverity.slice(0, 4)}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-  // Stateful incident fingerprinting & deduplication
+  // Stateful incident fingerprinting & deduplication check (read-only; committed only at final commit point)
   const fingerprint = getIncidentFingerprint(headline, sourceCategory, options?.sourceFeedKey);
   const existingIncident = trackedIncidents.get(fingerprint);
   const isSeverityChanged = !existingIncident || existingIncident.lastSeverity !== effectiveSeverity;
   const isDuplicateDropped = daemonConfig.dedupEnabled && !isSeverityChanged && filterDecision.allowBroadcast;
-
-  if (filterDecision.allowBroadcast && isSeverityChanged) {
-    trackedIncidents.set(fingerprint, {
-      fingerprint,
-      lastSeverity: effectiveSeverity,
-      lastNotifiedAt: new Date().toISOString(),
-      count: (existingIncident?.count || 0) + 1,
-    });
-  } else if (existingIncident) {
-    existingIncident.count++;
-  }
 
   const finalFilterReason = isDuplicateDropped
     ? `SUPPRESSED (DEDUPLICATED): Incident "${fingerprint}" already tracked at ${effectiveSeverity} severity with no change.`
@@ -1749,8 +1904,15 @@ Respond ONLY with valid JSON:
     emailDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
   };
 
+  throwIfScanCancelled(options?.signal, options?.generation, 'before autoDispatchItemChannels');
+
   if (!item.isFilteredOut && !item.isDuplicateDropped) {
-    await autoDispatchItemChannels(item);
+    await autoDispatchItemChannels(item, {
+      signal: options?.signal,
+      generation: options?.generation,
+      outboundRequestFn: options?.outboundRequestFn,
+    });
+    throwIfScanCancelled(options?.signal, options?.generation, 'after autoDispatchItemChannels');
   } else if (item.isDuplicateDropped) {
     item.teamsDispatch = { dispatched: false, delivered: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
     item.whatsAppDispatch = { dispatched: false, delivered: false, responseDetail: 'SUPPRESSED: Duplicate incident with unchanged severity.' };
@@ -1764,13 +1926,32 @@ Respond ONLY with valid JSON:
   return item;
 }
 
-async function autoDispatchItemChannels(item: IngestedNewsItem) {
+/**
+ * Sequential channel dispatch helper.
+ * External notifications accepted by an earlier channel cannot be rolled back over HTTP.
+ * - Ordinary channel request failures are recorded on the item's receipt and still reach the commit point.
+ * - Scan cancellation (PollTimeoutError / ScanCancelledError) aborts remaining channels and propagates
+ *   before the commit point so `newsItems` and `trackedIncidents` remain consistent (no uncommitted
+ *   deduplication state suppresses future recovery scans for incomplete dispatches).
+ */
+async function autoDispatchItemChannels(
+  item: IngestedNewsItem,
+  dispatchControl?: {
+    signal?: AbortSignal;
+    generation?: number;
+    outboundRequestFn?: typeof safeOutboundHttpsRequest;
+  }
+) {
+  const requestFn = dispatchControl?.outboundRequestFn ?? safeOutboundHttpsRequest;
+  throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'autoDispatch entry');
   if (daemonConfig.autoDispatchTeams && daemonConfig.teamsEnabled && daemonConfig.msTeamsWebhookUrl) {
-    item.teamsDispatch = await dispatchToMSTeamsChannel(daemonConfig.msTeamsWebhookUrl, item);
+    item.teamsDispatch = await dispatchToMSTeamsChannel(daemonConfig.msTeamsWebhookUrl, item, requestFn, dispatchControl);
   }
+  throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'autoDispatch before WhatsApp');
   if (daemonConfig.autoDispatchWhatsApp && daemonConfig.whatsAppEnabled && daemonConfig.whatsAppPhone) {
-    item.whatsAppDispatch = await dispatchToWhatsAppChannel(daemonConfig, item);
+    item.whatsAppDispatch = await dispatchToWhatsAppChannel(daemonConfig, item, requestFn, dispatchControl);
   }
+  throwIfScanCancelled(dispatchControl?.signal, dispatchControl?.generation, 'autoDispatch before Email');
   if (daemonConfig.autoDispatchEmail && daemonConfig.emailEnabled && daemonConfig.emailRecipients) {
     item.emailDispatch = await dispatchToEmailChannel(daemonConfig, item);
   }
@@ -1852,9 +2033,10 @@ function composeAbortSignal(timeoutMs: number, parentSignal?: AbortSignal): Abor
 
 async function fetchFlightAwareStats(
   target: 'GLOBAL' | string,
-  parentSignal?: AbortSignal
+  parentSignal?: AbortSignal,
+  generation?: number
 ): Promise<FlightAwareStats | null> {
-  if (parentSignal?.aborted) return null;
+  throwIfScanCancelled(parentSignal, generation, 'fetchFlightAwareStats entry');
   const cacheKey = target.toUpperCase();
   const cached = flightAwareCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAt < FLIGHTAWARE_CACHE_TTL_MS) {
@@ -1875,8 +2057,10 @@ async function fetchFlightAwareStats(
       },
       signal: composeAbortSignal(4500, parentSignal),
     });
+    throwIfScanCancelled(parentSignal, generation, 'fetchFlightAwareStats post-fetch');
     if (!res.ok) return null;
     const html = await res.text();
+    throwIfScanCancelled(parentSignal, generation, 'fetchFlightAwareStats post-text');
 
     const delayAllMatch = html.match(/Total delays today[^:]*:(?:&nbsp;|\s)*([\d,]+)/i);
     const cancelAllMatch = html.match(/Total cancellations today[^:]*:(?:&nbsp;|\s)*([\d,]+)/i);
@@ -1899,7 +2083,15 @@ async function fetchFlightAwareStats(
       flightAwareCache.set('US', stats);
     }
     return stats;
-  } catch {
+  } catch (err: unknown) {
+    if (
+      err instanceof ScanCancelledError ||
+      err instanceof PollTimeoutError ||
+      isScanCancelled(parentSignal, generation)
+    ) {
+      throwIfScanCancelled(parentSignal, generation, 'fetchFlightAwareStats catch');
+      throw err;
+    }
     return null;
   }
 }
@@ -1953,7 +2145,8 @@ function decodeXmlEntities(str: string): string {
     .replace(/&nbsp;/g, ' ');
 }
 
-async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFeedScanResult> {
+async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: number): Promise<LiveFeedScanResult> {
+  throwIfScanCancelled(parentSignal, generation, 'pollLiveAviationFeeds entry');
   const polledSources = new Set<string>();
   const activeFeedKeys = new Set<string>();
   const recoverySignals: RecoverySignal[] = [];
@@ -2162,8 +2355,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'FAA feed');
     logErrorOnce('FAA_FEED_ERROR', `FAA feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-FAA feed');
 
   // ------------------------------------------------------------------------
   // 2. Hong Kong Observatory Active Weather Warnings (NOT whatsnew PR blog)
@@ -2228,8 +2423,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'HKO feed');
     logErrorOnce('HKO_FEED_ERROR', `HKO feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-HKO feed');
 
   // ------------------------------------------------------------------------
   // 3. NOAA National Hurricane Center (Atlantic, East Pacific, Central Pacific)
@@ -2241,6 +2438,7 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
   ];
 
   for (const nhc of nhcUrls) {
+    throwIfScanCancelled(parentSignal, generation, 'NHC loop');
     try {
       const nhcRes = await fetch(nhc.url, {
         headers: { 'User-Agent': browserUA },
@@ -2278,9 +2476,11 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
         }
       }
     } catch (err: unknown) {
+      if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'NHC feed');
       logErrorOnce('NOAA_NHC_FEED_ERROR', `NOAA NHC feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-NHC feeds');
 
   // ------------------------------------------------------------------------
   // 4. GDACS (UN/EC Global Disasters - Strictly EQ/TC/VO/TS Orange/Red or EQ >=5.5 within 72h)
@@ -2338,8 +2538,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'GDACS feed');
     logErrorOnce('GDACS_FEED_ERROR', `GDACS live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-GDACS feed');
 
   // ------------------------------------------------------------------------
   // 5. USGS Real-time Seismology (M5.5+ globally OR M4.8+ Japan/Major Hub regions)
@@ -2415,8 +2617,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'USGS feed');
     logErrorOnce('USGS_FEED_ERROR', `USGS feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-USGS feed');
 
   // ------------------------------------------------------------------------
   // 6. NOAA NWS Severe Hub Weather Alerts (US Major Hubs Only, Aviation Hazards Only)
@@ -2519,8 +2723,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'NWS feed');
     logErrorOnce('NWS_FEED_ERROR', `NWS live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-NWS feed');
 
   // ------------------------------------------------------------------------
   // 7. Japan Meteorological Agency (JMA EqVol - Skip routine scheduled ashfall)
@@ -2566,8 +2772,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'JMA feed');
     logErrorOnce('JMA_FEED_ERROR', `JMA live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-JMA feed');
 
   // ------------------------------------------------------------------------
   // 8. Delta Weather Waivers (Disruption vs Operations Resumed Normalization)
@@ -2612,8 +2820,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'Delta waiver feed');
     logErrorOnce('DELTA_FEED_ERROR', `Delta waiver feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-Delta feed');
 
   // ------------------------------------------------------------------------
   // 9. ICAO/NOAA International SIGMETs (Volcanic Ash / Tropical Cyclones), Smithsonian VAAC & IATA
@@ -2635,8 +2845,9 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch {
-    // Non-fatal cross-verification helper feed
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'Smithsonian feed');
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-Smithsonian feed');
 
   try {
     const isigRes = await fetch('https://aviationweather.gov/api/data/isigmet?format=json', {
@@ -2735,8 +2946,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch (err: unknown) {
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'ISIGMET feed');
     logErrorOnce('ISIGMET_FEED_ERROR', `ICAO SIGMET feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-ISIGMET feed');
 
   // IATA Operational Pressroom check (strict severe ops triggers only)
   try {
@@ -2770,8 +2983,9 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       }
     }
   } catch {
-    // Non-fatal
+    if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'IATA feed');
   }
+  throwIfScanCancelled(parentSignal, generation, 'post-IATA feed');
 
   // ------------------------------------------------------------------------
   // 10. Live Global Breaking Aviation News Wire (STRICT >=2 Outlet Cross-Verification)
@@ -2834,13 +3048,16 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
       ...pssItQueries.map((q) => ({ ...q, feedPrefix: 'PSS_IT_WIRE' as const })),
     ].map(async (nw) => {
       try {
+        throwIfScanCancelled(parentSignal, generation, `wire ${nw.queryKey}`);
         const res = await fetch(nw.url, {
           headers: { 'User-Agent': browserUA },
           signal: composeAbortSignal(6000, parentSignal),
         });
+        throwIfScanCancelled(parentSignal, generation, `wire post-fetch ${nw.queryKey}`);
         if (!res.ok) return;
         polledSources.add(nw.feedPrefix);
         const xml = await res.text();
+        throwIfScanCancelled(parentSignal, generation, `wire post-text ${nw.queryKey}`);
         const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
 
         for (const it of items.slice(0, 15)) {
@@ -3164,10 +3381,15 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
           }
         }
       } catch (err: unknown) {
+        if (isScanCancelled(parentSignal, generation)) {
+          return;
+        }
         logErrorOnce(`${nw.feedPrefix}_ERR`, `Aviation wire fetch notice: ${err instanceof Error ? err.message : String(err)}`);
       }
     })
   );
+
+  throwIfScanCancelled(parentSignal, generation, 'post-wire Promise.allSettled');
 
   // Deduplicate identical headlines between PSS_IT_WIRE and NEWS_WIRE (preferring PSS_IT_WIRE for airline IT outages)
   const pssTitles = new Set(
@@ -3184,6 +3406,7 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
     .slice(0, 10);
 
   for (const wire of sortedWire) {
+    throwIfScanCancelled(parentSignal, generation, 'wire cluster loop');
     const corroboratesFaaNational =
       wire.clusterKey === 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP' &&
       Array.from(activeFeedKeys).some((k) => k.startsWith('FAA_NAS:NATIONAL_STOP'));
@@ -3256,26 +3479,40 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal): Promise<LiveFe
 }
 
 // Tracked background polling, FlightAware Telemetry Cross-Verification, & Auto-Disappear on Normalization
-let isPollingInProgress = false;
 
-async function processLiveFeedScan(signal?: AbortSignal): Promise<{
+async function processLiveFeedScan(
+  signal?: AbortSignal,
+  context?: {
+    generation?: number;
+    outboundRequestFn?: typeof safeOutboundHttpsRequest;
+    geminiGenerateContentFn?: GeminiGenerateContentFn;
+  }
+): Promise<{
   newlyAdded: IngestedNewsItem[];
   updatedCount: number;
   autoResolvedCount: number;
   scannedSources: string[];
 }> {
-  const scan = await pollLiveAviationFeeds(signal);
+  const generation = context?.generation ?? scanGeneration;
+  const outboundRequestFn = context?.outboundRequestFn ?? safeOutboundHttpsRequest;
+  const geminiGenerateContentFn = context?.geminiGenerateContentFn;
+  throwIfScanCancelled(signal, generation, 'processLiveFeedScan entry');
+
+  const scan = await pollLiveAviationFeeds(signal, generation);
+  throwIfScanCancelled(signal, generation, 'after pollLiveAviationFeeds');
+
   const newlyAdded: IngestedNewsItem[] = [];
   let updatedCount = 0;
   let autoResolvedCount = 0;
 
   // Fetch global/US FlightAware snapshot once per scan if any candidate needs it
   const hasAnyCandidates = scan.candidates.length > 0;
-  const globalFa = hasAnyCandidates ? await fetchFlightAwareStats('GLOBAL', signal) : null;
+  const globalFa = hasAnyCandidates ? await fetchFlightAwareStats('GLOBAL', signal, generation) : null;
+  throwIfScanCancelled(signal, generation, 'after global FlightAware');
 
   // Step 1: Cross-Verify + Enrich with Live FlightAware Numbers + Ingest/Update
   for (const candidate of scan.candidates) {
-    if (signal?.aborted) break;
+    throwIfScanCancelled(signal, generation, 'candidate loop');
     const baseEval = evaluateWithHeuristics(candidate.headline, candidate.summary, candidate.sourceCategory);
     const mergedOverride: Partial<NewsEvaluationResult> = {
       ...baseEval,
@@ -3317,7 +3554,8 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
       let sumCancels = 0;
       let faHits = 0;
       const targetHubs = airports.slice(0, 3);
-      const faResults = await Promise.all(targetHubs.map((ap) => fetchFlightAwareStats(ap, signal)));
+      const faResults = await Promise.all(targetHubs.map((ap) => fetchFlightAwareStats(ap, signal, generation)));
+      throwIfScanCancelled(signal, generation, 'after hub FlightAware');
       for (const fa of faResults) {
         if (fa && (fa.delayed > 0 || fa.cancelled > 0)) {
           sumDelays += fa.delayed;
@@ -3344,10 +3582,6 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
       telemetrySource = 'HEADLINE_REPORTED';
     }
 
-    const existingActiveIndex = newsItems.findIndex(
-      (n) => n.sourceFeedKey === candidate.sourceFeedKey && n.status === 'ACTIVE'
-    );
-
     const evaluated = await evaluateIncomingNews(
       candidate.headline,
       candidate.summary,
@@ -3362,7 +3596,17 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
         verifiedBy: Array.from(verifiedSet),
         telemetrySource,
         signal,
+        generation,
+        outboundRequestFn,
+        geminiGenerateContentFn,
       }
+    );
+
+    throwIfScanCancelled(signal, generation, 'before candidate commit');
+
+    // Resolve active index at commit time so concurrent manual ingests cannot shift indices
+    const existingActiveIndex = newsItems.findIndex(
+      (n) => n.sourceFeedKey === candidate.sourceFeedKey && n.status === 'ACTIVE'
     );
 
     if (existingActiveIndex !== -1) {
@@ -3380,7 +3624,9 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
           hasSeverityChanged: true,
           isDuplicateDropped: false,
         };
+        throwIfScanCancelled(signal, generation, 'before severity update commit');
         newsItems[existingActiveIndex] = updatedItem;
+        commitTrackedIncident(updatedItem);
         updatedCount++;
         broadcastSSE('ITEM_UPDATED', { item: updatedItem, stats: calculateDaemonStats() });
       } else if (countsChanged && !evaluated.isFilteredOut) {
@@ -3393,8 +3639,12 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
           verifiedBy: evaluated.verifiedBy,
           verificationStatus: evaluated.verificationStatus,
         };
+        throwIfScanCancelled(signal, generation, 'before telemetry update commit');
         newsItems[existingActiveIndex] = refreshed;
+        commitTrackedIncident(evaluated);
         broadcastSSE('ITEM_UPDATED', { item: refreshed, stats: calculateDaemonStats() });
+      } else {
+        commitTrackedIncident(evaluated);
       }
       continue;
     }
@@ -3416,10 +3666,14 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
     );
     if (alreadyRecorded) continue;
 
+    throwIfScanCancelled(signal, generation, 'before NEW_ITEM commit');
     newsItems.unshift(evaluated);
+    commitTrackedIncident(evaluated);
     newlyAdded.push(evaluated);
     broadcastSSE('NEW_ITEM', { item: evaluated, stats: calculateDaemonStats() });
   }
+
+  throwIfScanCancelled(signal, generation, 'before Step 2 auto-clear');
 
   // Step 2: AUTOMATICALLY REMOVE notifications when severity returns to NORMAL (no manual marking needed)
   const nowMs = Date.now();
@@ -3495,6 +3749,7 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
     }
 
     if (shouldAutoClear) {
+      throwIfScanCancelled(signal, generation, 'before auto-clear mutation');
       // Remove automatically from active newsItems so notification disappears without manual action!
       newsItems.splice(i, 1);
       autoClearedNormalCount++;
@@ -3521,6 +3776,7 @@ async function processLiveFeedScan(signal?: AbortSignal): Promise<{
     }
   }
 
+  throwIfScanCancelled(signal, generation, 'before trim');
   if (newsItems.length > 60) {
     newsItems.length = 60;
   }
@@ -3575,16 +3831,10 @@ export interface PollScanSummary {
   scannedSources: string[];
 }
 
-export class PollTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`Live feed scan exceeded watchdog timeout (${timeoutMs}ms).`);
-    this.name = 'PollTimeoutError';
-  }
-}
-
 export interface CreateAppOptions {
   nodeEnv?: string;
   appUrl?: string;
+  trustedOrigins?: string | string[];
   trustProxy?: TrustProxyConfig;
   adminPasscode?: string;
   operatorPasscode?: string;
@@ -3598,12 +3848,26 @@ export interface CreateAppOptions {
   pollRateLimitMax?: number;
   dispatchRateLimitMax?: number;
   pollTimeoutMs?: number;
-  pollExecutor?: (signal: AbortSignal) => Promise<PollScanSummary>;
+  pollExecutor?: (
+    signal: AbortSignal,
+    context?: {
+      generation: number;
+      outboundRequestFn: typeof safeOutboundHttpsRequest;
+      geminiGenerateContentFn?: GeminiGenerateContentFn;
+    }
+  ) => Promise<PollScanSummary>;
   outboundRequestFn?: typeof safeOutboundHttpsRequest;
+  geminiGenerateContentFn?: GeminiGenerateContentFn;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   if (options.resetStateOnCreate) {
+    scanGeneration++;
+    if (activePollAbortController) {
+      activePollAbortController.abort(new ScanCancelledError('Scan invalidated by createApp reset.'));
+      activePollAbortController = null;
+    }
+    activePollPromise = null;
     newsItems = [];
     autoClearedNormalCount = 0;
     clearedIncidentHistory.clear();
@@ -3628,6 +3892,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const authManager = new SkyAlertAuthManager({
     nodeEnv: envName,
     appUrl: options.appUrl,
+    trustedOrigins: options.trustedOrigins,
     sessionSecret: options.sessionSecret,
     adminPasscode: options.adminPasscode,
     operatorPasscode: options.operatorPasscode,
@@ -3640,6 +3905,7 @@ export function createApp(options: CreateAppOptions = {}) {
     isProduction,
     trustProxyEnabled,
     appUrl: options.appUrl,
+    trustedOrigins: options.trustedOrigins,
   });
 
   const app = express();
@@ -3659,6 +3925,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const pollExecutor = options.pollExecutor ?? processLiveFeedScan;
   const pollTimeoutMs = Math.max(50, options.pollTimeoutMs ?? 45_000);
   const outboundRequest = options.outboundRequestFn ?? safeOutboundHttpsRequest;
+  const geminiGenerateContent = options.geminiGenerateContentFn;
 
   async function runPollWithLock(): Promise<
     { busy: true } | { busy: false; result: PollScanSummary }
@@ -3668,19 +3935,32 @@ export function createApp(options: CreateAppOptions = {}) {
     }
     isPollingInProgress = true;
 
+    const generation = scanGeneration;
     const ac = new AbortController();
+    activePollAbortController = ac;
     let watchdog: NodeJS.Timeout | null = null;
     let timedOut = false;
 
-    const execPromise = Promise.resolve().then(() => pollExecutor(ac.signal));
+    const execPromise = Promise.resolve().then(() =>
+      pollExecutor(ac.signal, {
+        generation,
+        outboundRequestFn: outboundRequest,
+        geminiGenerateContentFn: geminiGenerateContent,
+      })
+    );
+    activePollPromise = execPromise;
 
     // Lock stays held until the underlying pollExecutor actually settles,
     // even if watchdog aborts waiting, preventing overlapping un-cancellable work.
     execPromise.then(
       () => {
+        if (activePollAbortController === ac) activePollAbortController = null;
+        if (activePollPromise === execPromise) activePollPromise = null;
         isPollingInProgress = false;
       },
       () => {
+        if (activePollAbortController === ac) activePollAbortController = null;
+        if (activePollPromise === execPromise) activePollPromise = null;
         isPollingInProgress = false;
       }
     );
@@ -3695,6 +3975,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
     try {
       const result = await Promise.race([execPromise, timeoutPromise]);
+      throwIfScanCancelled(ac.signal, generation, 'post-race commit');
       return { busy: false, result };
     } catch (err) {
       if (timedOut) {
@@ -4167,10 +4448,13 @@ export function createApp(options: CreateAppOptions = {}) {
             verifiedBy: [`Manual Operator Entry (${req.user?.username || 'operator'}) — Unverified`],
             telemetrySource: 'MANUAL_UNVERIFIED',
             isManualEntry: true,
+            outboundRequestFn: outboundRequest,
+            geminiGenerateContentFn: geminiGenerateContent,
           }
         );
 
         newsItems.unshift(newItem);
+        commitTrackedIncident(newItem);
         broadcastSSE('NEW_ITEM', { item: newItem, stats: calculateDaemonStats() });
 
         res.json({ success: true, item: newItem, stats: calculateDaemonStats() });
@@ -4452,6 +4736,17 @@ export function createApp(options: CreateAppOptions = {}) {
     authManager.requireAuth,
     authManager.requireRole('ADMIN'),
     async (_req: Request, res: Response) => {
+      scanGeneration++;
+      if (activePollAbortController) {
+        activePollAbortController.abort(new ScanCancelledError('Live feed scan invalidated by system reset.'));
+      }
+      if (activePollPromise) {
+        await Promise.race([
+          activePollPromise.catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 50)),
+        ]);
+      }
+
       newsItems = [];
       autoClearedNormalCount = 0;
       clearedIncidentHistory.clear();
@@ -4459,9 +4754,11 @@ export function createApp(options: CreateAppOptions = {}) {
       reportedErrorMessages.clear();
       flightAwareCache.clear();
       broadcastSSE('RESET', { newsItems, stats: calculateDaemonStats() });
-      runPollWithLock().catch((err) =>
-        console.warn('[SkyAlert] Post-reset live scan notice:', sanitizeSecretText(err instanceof Error ? err.message : String(err)))
-      );
+      if (!isPollingInProgress && daemonConfig.systemArmed && options.enableAutoPolling !== false) {
+        runPollWithLock().catch((err) =>
+          console.warn('[SkyAlert] Post-reset live scan notice:', sanitizeSecretText(err instanceof Error ? err.message : String(err)))
+        );
+      }
       res.json({ success: true, count: newsItems.length });
     }
   );
@@ -4470,6 +4767,10 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof PollTimeoutError) {
       res.status(504).json({ error: err.message });
+      return;
+    }
+    if (err instanceof ScanCancelledError) {
+      res.status(409).json({ error: err.message });
       return;
     }
     if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
@@ -4496,7 +4797,13 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   };
 
-  return { app, authManager, stopTimers, runPollWithLock };
+  return {
+    app,
+    authManager,
+    stopTimers,
+    runPollWithLock,
+    getTrackedIncidentsSnapshot: () => Array.from(trackedIncidents.values()),
+  };
 }
 
 async function startServer() {
