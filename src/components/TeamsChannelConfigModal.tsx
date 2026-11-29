@@ -160,7 +160,7 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
               Microsoft Teams Channel Notification Setup
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Target channel endpoint for real-time Medium and High flight disruption broadcasts
+              Target MS Teams channel endpoint for SkyAlert Disruption Management System alerts
             </p>
           </div>
 

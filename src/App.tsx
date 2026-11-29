@@ -860,21 +860,24 @@ export default function App() {
               <Lock className="w-6 h-6 text-indigo-300" />
             </div>
             <h1 className="text-xl font-semibold text-white tracking-tight">
-              SkyAlert Control Plane
+              SkyAlert
             </h1>
+            <p className="text-xs font-medium text-indigo-300">
+              Disruption Management System
+            </p>
             <p className="text-xs text-slate-400">
               {authStatusLoading
-                ? 'Checking control-plane security posture...'
+                ? 'Checking Disruption Management System security posture...'
                 : bootstrapRequired
-                ? 'Initial Administrator Setup · No preconfigured passcode detected.'
-                : 'Authenticated session required for aviation telemetry and dispatch controls.'}
+                ? 'Global Disruption Intelligence & Management Platform · Initial Administrator Setup'
+                : 'Global Disruption Intelligence & Management Platform · Authenticated session required.'}
             </p>
           </div>
 
           {authStatusLoading ? (
             <div className="flex items-center justify-center py-6 text-xs text-slate-400 gap-2">
               <RefreshCw className="w-4 h-4 animate-spin" />
-              <span>Verifying authentication state...</span>
+              <span>Loading SkyAlert Disruption Management System...</span>
             </div>
           ) : (
             <form onSubmit={handleAuthSubmit} className="space-y-4">
@@ -952,7 +955,7 @@ export default function App() {
         </div>
 
         <footer className="py-4 text-center text-xs text-slate-500">
-          Mushtaq Saleem - BCD All Rights Reserved
+          SkyAlert | Disruption Management System · Global Disruption Intelligence &amp; Management Platform · Mushtaq Saleem - BCD All Rights Reserved
         </footer>
       </div>
     );
@@ -1051,7 +1054,7 @@ export default function App() {
       </main>
 
       <footer className="border-t border-white/[0.06] py-5 px-4 text-center text-xs text-slate-500">
-        Mushtaq Saleem - BCD All Rights Reserved
+        SkyAlert | Disruption Management System · Global Disruption Intelligence &amp; Management Platform · Mushtaq Saleem - BCD All Rights Reserved
       </footer>
 
       {/* Modals */}

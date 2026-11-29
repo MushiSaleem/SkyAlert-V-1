@@ -126,7 +126,7 @@ export const TeamsCardPreviewModal: React.FC<TeamsCardPreviewModalProps> = ({
                 </div>
                 <div>
                   <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                    SkyAlert Flight Disruption Bot <span className="text-[10px] px-1 bg-slate-700 rounded text-slate-300">BOT</span>
+                    SkyAlert DMS <span className="text-[10px] px-1 bg-slate-700 rounded text-slate-300">BOT</span>
                   </div>
                   <div className="text-[10px] text-slate-400">
                     Dispatched via Webhook to this channel

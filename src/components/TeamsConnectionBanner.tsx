@@ -908,7 +908,7 @@ export const TeamsConnectionBanner: React.FC<TeamsConnectionBannerProps> = ({
                 </div>
                 <div className="bg-sky-950/20 border border-sky-500/20 rounded-xl p-3 text-xs text-sky-100 font-mono space-y-2 max-h-48 overflow-y-auto">
                   <div className="text-white font-bold">
-                    Subject: [SkyAlert {latestItem?.severity || 'ALERT'}] {latestItem?.headline || 'Flight Disruption Wire'}
+                    Subject: [SkyAlert {latestItem?.severity || 'ALERT'}] {latestItem?.headline || 'Disruption Management System Alert'}
                   </div>
                   <div className="text-[11px] text-slate-400 whitespace-pre-wrap">
                     {latestItem ? formatEmailNotification(latestItem).plainText.slice(0, 220) + '...' : 'No incident loaded.'}

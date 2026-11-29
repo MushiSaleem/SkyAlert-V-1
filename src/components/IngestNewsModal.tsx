@@ -81,7 +81,7 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
               Ingest News Wire / Test Noise Filtration
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Submit news text or choose presets to verify automatic noise filtering and MS Teams channel alerts
+              Submit disruption intelligence or choose presets to verify automatic noise filtering and SkyAlert channel alerts
             </p>
           </div>
 
@@ -119,7 +119,7 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
                   <span>🌋 Volcanic Ash Plume (Critical)</span>
                 </div>
                 <div className="text-[10px] text-slate-400">
-                  Expected: Score 92/100 • Dispatches to MS Teams
+                  Expected: Score 92/100 • Dispatches to Active Channels
                 </div>
               </button>
 
@@ -141,7 +141,7 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
                   <span>🌀 Super Typhoon Ground Stop (High)</span>
                 </div>
                 <div className="text-[10px] text-slate-400">
-                  Expected: Score 78/100 • Dispatches to MS Teams
+                  Expected: Score 78/100 • Dispatches to Active Channels
                 </div>
               </button>
 
@@ -290,7 +290,7 @@ export const IngestNewsModal: React.FC<IngestNewsModalProps> = ({
                 >
                   {resultItem.isFilteredOut
                     ? 'DROPPED AS LOW NOISE'
-                    : `QUALIFIED FOR MS TEAMS (${resultItem.severity})`}
+                    : `QUALIFIED FOR DISPATCH (${resultItem.severity})`}
                 </span>
                 <span className="text-[11px] text-white">
                   Score: <strong>{resultItem.priorityScore}</strong>/100

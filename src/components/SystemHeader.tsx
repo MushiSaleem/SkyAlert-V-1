@@ -53,11 +53,14 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
         {/* Zone 1: Brand wordmark */}
         <div className="flex items-center gap-3 shrink-0">
           <a href="/" className="text-base sm:text-lg font-semibold tracking-tight text-white whitespace-nowrap">
-            SkyAlert <span className="font-normal text-slate-400 text-xs sm:text-sm">· Flight Wire</span>
+            SkyAlert <span className="font-normal text-slate-400 text-xs sm:text-sm">· Disruption Management System</span>
           </a>
-          <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400 border-l border-white/[0.1] pl-3">
+          <span
+            className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400 border-l border-white/[0.1] pl-3"
+            title="Global Disruption Intelligence & Management Platform"
+          >
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Authenticated Control Plane</span>
+            <span>Centralized DMS</span>
           </span>
         </div>
 
