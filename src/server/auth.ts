@@ -214,45 +214,68 @@ export class SkyAlertAuthManager {
     const appUrl = (options?.appUrl ?? process.env.APP_URL ?? '').trim();
 
     if (this.isProduction) {
-      if (adminPass.length < 12 || !hasMinimumEntropy(adminPass)) {
-        throw new Error(
-          'FATAL: SKYALERT_ADMIN_PASSCODE (minimum 12 characters with varied characters) is required in production mode.'
+      if (!adminPass) {
+        console.warn(
+          '[SkyAlert Auth] SKYALERT_ADMIN_PASSCODE is not configured; Admin login is disabled (fail-closed) until configured.'
+        );
+      } else if (adminPass.length < 12 || !hasMinimumEntropy(adminPass)) {
+        console.warn(
+          '[SkyAlert Auth] SKYALERT_ADMIN_PASSCODE does not meet production strength requirements (>= 12 chars with varied characters); ignoring insecure value (fail-closed).'
         );
       }
-      if (envSecret.length < 32 || !hasMinimumEntropy(envSecret)) {
-        throw new Error(
-          'FATAL: SKYALERT_SESSION_SECRET (minimum 32 characters with varied characters) is required in production mode.'
+
+      if (!envSecret || envSecret.length < 32 || !hasMinimumEntropy(envSecret)) {
+        console.warn(
+          '[SkyAlert Auth] SKYALERT_SESSION_SECRET is missing or below 32 characters; using an ephemeral in-memory signing key.'
         );
       }
+
       if (operatorPass && (operatorPass.length < 12 || !hasMinimumEntropy(operatorPass))) {
-        throw new Error(
-          'FATAL: SKYALERT_OPERATOR_PASSCODE must be at least 12 characters when configured in production mode.'
+        console.warn(
+          '[SkyAlert Auth] SKYALERT_OPERATOR_PASSCODE does not meet production strength requirements (>= 12 chars with varied characters); operator login disabled.'
         );
       }
+
       if (viewerPass && (viewerPass.length < 12 || !hasMinimumEntropy(viewerPass))) {
-        throw new Error(
-          'FATAL: SKYALERT_VIEWER_PASSCODE must be at least 12 characters when configured in production mode.'
+        console.warn(
+          '[SkyAlert Auth] SKYALERT_VIEWER_PASSCODE does not meet production strength requirements (>= 12 chars with varied characters); viewer login disabled.'
         );
       }
+
       if (!appUrl || appUrl === 'MY_APP_URL' || !isValidHttpUrl(appUrl)) {
-        throw new Error(
-          'FATAL: A valid APP_URL (http:// or https://) is required in production mode for strict Origin enforcement.'
+        console.warn(
+          '[SkyAlert Auth] APP_URL is missing or invalid in production mode; cross-origin protection remains fail-closed.'
         );
       }
     }
 
-    this.signingSecret =
-      envSecret.length >= 16 ? Buffer.from(envSecret, 'utf-8') : crypto.randomBytes(32);
+    const useEnvSigningSecret = this.isProduction
+      ? envSecret.length >= 32 && hasMinimumEntropy(envSecret)
+      : envSecret.length >= 16;
+
+    this.signingSecret = useEnvSigningSecret
+      ? Buffer.from(envSecret, 'utf-8')
+      : crypto.randomBytes(32);
 
     this.sessionTtlMs = options?.sessionTtlMs ?? 8 * 60 * 60 * 1000;
 
-    if (adminPass) {
+    const adminValid =
+      Boolean(adminPass) &&
+      (!this.isProduction || (adminPass.length >= 12 && hasMinimumEntropy(adminPass)));
+    const operatorValid =
+      Boolean(operatorPass) &&
+      (!this.isProduction || (operatorPass.length >= 12 && hasMinimumEntropy(operatorPass)));
+    const viewerValid =
+      Boolean(viewerPass) &&
+      (!this.isProduction || (viewerPass.length >= 12 && hasMinimumEntropy(viewerPass)));
+
+    if (adminValid) {
       this.setCredential('admin', 'ADMIN', adminPass);
     }
-    if (operatorPass) {
+    if (operatorValid) {
       this.setCredential('operator', 'OPERATOR', operatorPass);
     }
-    if (viewerPass) {
+    if (viewerValid) {
       this.setCredential('viewer', 'VIEWER', viewerPass);
     }
   }

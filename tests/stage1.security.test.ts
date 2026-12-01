@@ -21,6 +21,7 @@ import { TeamsCardPreviewModal } from '../src/components/TeamsCardPreviewModal.j
 import { TeamsChannelConfigModal } from '../src/components/TeamsChannelConfigModal.js';
 import { TeamsConnectionBanner } from '../src/components/TeamsConnectionBanner.js';
 import { escapeHtml, formatEmailNotification } from '../src/utils/notificationFormatters.js';
+import { parseAuthLoginResponse } from '../src/utils/authClient.js';
 import type { IngestedNewsItem, SystemDaemonConfig } from '../src/types/alert.js';
 
 const SAME_ORIGIN_HOST = 'localhost:3000';
@@ -947,51 +948,92 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
     return created;
   }
 
-  it('enforces production startup requirements, blocks removed bootstrap in all modes, and logs in Admin via env passcode', async () => {
-    expect(() =>
-      createApp({
-        nodeEnv: 'production',
-        adminPasscode: '',
-        sessionSecret: SESSION_SECRET,
-        appUrl: 'https://skyalert.example.com',
-        enableAutoPolling: false,
-        skipDiskConfig: true,
-      })
-    ).toThrow(/SKYALERT_ADMIN_PASSCODE/i);
+  it('boots fail-closed in production without crashing health checks, blocks removed bootstrap in all modes, and logs in Admin via env passcode', async () => {
+    // 1. Missing SKYALERT_ADMIN_PASSCODE, SKYALERT_SESSION_SECRET, and APP_URL in production must NOT crash startup
+    // (required for Cloud Run PORT=3000 container health checks), while failing closed on auth and mutations.
+    const unconfiguredProd = buildTestApp({
+      nodeEnv: 'production',
+      adminPasscode: '',
+      operatorPasscode: '',
+      viewerPasscode: '',
+      sessionSecret: '',
+      appUrl: '',
+    });
 
-    expect(() =>
-      createApp({
-        nodeEnv: 'production',
-        adminPasscode: 'short-pass',
-        sessionSecret: SESSION_SECRET,
-        appUrl: 'https://skyalert.example.com',
-        enableAutoPolling: false,
-        skipDiskConfig: true,
-      })
-    ).toThrow(/SKYALERT_ADMIN_PASSCODE/i);
+    const healthUnconfigured = await request(unconfiguredProd.app).get('/api/health');
+    expect(healthUnconfigured.status).toBe(200);
+    expect(healthUnconfigured.body.status).toBe('ok');
 
-    expect(() =>
-      createApp({
-        nodeEnv: 'production',
-        adminPasscode: ADMIN_PASS,
-        sessionSecret: 'too-short',
-        appUrl: 'https://skyalert.example.com',
-        enableAutoPolling: false,
-        skipDiskConfig: true,
-      })
-    ).toThrow(/SKYALERT_SESSION_SECRET/i);
+    const statusUnconfigured = await request(unconfiguredProd.app).get('/api/auth/status');
+    expect(statusUnconfigured.status).toBe(200);
+    expect(statusUnconfigured.body.authConfigured).toBe(false);
+    expect(statusUnconfigured.body.productionMode).toBe(true);
 
-    expect(() =>
-      createApp({
-        nodeEnv: 'production',
-        adminPasscode: ADMIN_PASS,
-        sessionSecret: SESSION_SECRET,
-        appUrl: '',
-        enableAutoPolling: false,
-        skipDiskConfig: true,
-      })
-    ).toThrow(/APP_URL/i);
+    // State-changing request with missing APP_URL in production is fail-closed rejected with 403
+    const blockedLoginMissingOrigin = await request(unconfiguredProd.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://skyalert.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: ADMIN_PASS });
+    expect(blockedLoginMissingOrigin.status).toBe(403);
 
+    // Protected read endpoint remains fail-closed (401)
+    expect((await request(unconfiguredProd.app).get('/api/system')).status).toBe(401);
+
+    // 2. Missing or weak SKYALERT_ADMIN_PASSCODE with valid APP_URL leaves admin disabled (503/401 fail-closed)
+    const missingPassProd = buildTestApp({
+      nodeEnv: 'production',
+      adminPasscode: '',
+      operatorPasscode: '',
+      viewerPasscode: '',
+      sessionSecret: SESSION_SECRET,
+      appUrl: 'https://skyalert.example.com',
+    });
+    const loginNoPass = await request(missingPassProd.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://skyalert.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: ADMIN_PASS });
+    expect(loginNoPass.status).toBe(503);
+    expect(loginNoPass.body.ok).toBe(false);
+    expect(loginNoPass.body.token).toBeUndefined();
+
+    const weakPassProd = buildTestApp({
+      nodeEnv: 'production',
+      adminPasscode: 'short-pass',
+      operatorPasscode: '',
+      viewerPasscode: '',
+      sessionSecret: SESSION_SECRET,
+      appUrl: 'https://skyalert.example.com',
+    });
+    const loginWeakPass = await request(weakPassProd.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://skyalert.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: 'short-pass' });
+    expect(loginWeakPass.status).toBe(503);
+    expect(loginWeakPass.body.ok).toBe(false);
+    expect(loginWeakPass.body.token).toBeUndefined();
+
+    // 3. Short SKYALERT_SESSION_SECRET in production falls back to an ephemeral in-memory signing key
+    const ephemeralSecretProd = buildTestApp({
+      nodeEnv: 'production',
+      adminPasscode: ADMIN_PASS,
+      operatorPasscode: '',
+      viewerPasscode: '',
+      sessionSecret: 'too-short',
+      appUrl: 'https://skyalert.example.com',
+    });
+    const ephemeralLogin = await request(ephemeralSecretProd.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://skyalert.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: ADMIN_PASS });
+    expect(ephemeralLogin.status).toBe(200);
+    expect(ephemeralLogin.body.ok).toBe(true);
+    expect(ephemeralLogin.body.token).toBeTruthy();
+
+    // 4. Configured production instance enforces auth, returns explicit { ok: true, token, user }, and rejects wrong passcodes
     const prod = buildTestApp({
       nodeEnv: 'production',
       appUrl: 'https://skyalert.example.com',
@@ -1013,13 +1055,14 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
     expect(bootProd.status).toBe(404);
     expect(bootProd.body.token).toBeUndefined();
 
-    // Admin signs in directly using configured SKYALERT_ADMIN_PASSCODE
     const badLogin = await request(prod.app)
       .post('/api/auth/login')
       .set('Origin', 'https://skyalert.example.com')
       .set('X-Requested-With', 'SkyAlert-UI')
       .send({ username: 'admin', passcode: 'Wrong-Passcode-2026!' });
     expect(badLogin.status).toBe(401);
+    expect(badLogin.body.ok).toBe(false);
+    expect(badLogin.body.token).toBeUndefined();
 
     const adminLogin = await request(prod.app)
       .post('/api/auth/login')
@@ -1027,8 +1070,17 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
       .set('X-Requested-With', 'SkyAlert-UI')
       .send({ username: 'admin', passcode: ADMIN_PASS });
     expect(adminLogin.status).toBe(200);
+    expect(adminLogin.body.ok).toBe(true);
     expect(adminLogin.body.token).toBeTruthy();
+    expect(adminLogin.body.user.username).toBe('admin');
     expect(adminLogin.body.user.role).toBe('ADMIN');
+    expect(typeof adminLogin.body.user.expiresAt).toBe('string');
+
+    // Authenticated Admin can load management console (/api/system) and mutate config
+    const systemRes = await request(prod.app)
+      .get('/api/system')
+      .set('Authorization', `Bearer ${adminLogin.body.token}`);
+    expect(systemRes.status).toBe(200);
 
     // Non-production also rejects /api/auth/bootstrap and never creates ad-hoc admin passwords
     const dev = createApp({
@@ -1048,6 +1100,66 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
     });
     expect(bootDev.status).toBe(404);
     expect(bootDev.body.token).toBeUndefined();
+  });
+
+  it('frontend parseAuthLoginResponse strictly validates JSON contract and never misreports non-JSON or incomplete HTTP 200 payloads', async () => {
+    // 1. Valid backend contract
+    const validRes = new Response(
+      JSON.stringify({
+        ok: true,
+        token: 'hdr.sig',
+        user: { username: 'admin', role: 'ADMIN', expiresAt: '2026-12-01T16:00:00.000Z' },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+    const validOutcome = await parseAuthLoginResponse(validRes);
+    expect(validOutcome).toEqual({
+      ok: true,
+      token: 'hdr.sig',
+      user: { username: 'admin', role: 'ADMIN', expiresAt: '2026-12-01T16:00:00.000Z' },
+    });
+
+    // 2. HTTP 200 HTML response (e.g. proxy or SPA fallback) is rejected with clear diagnostic, never "Authentication failed (HTTP 200)"
+    const html200Res = new Response('<!doctype html><html><body>SPA</body></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    });
+    const htmlOutcome = await parseAuthLoginResponse(html200Res);
+    expect(htmlOutcome.ok).toBe(false);
+    if (!htmlOutcome.ok) {
+      expect(htmlOutcome.error).toMatch(/non-JSON response/i);
+      expect(htmlOutcome.error).not.toMatch(/^Authentication failed \(HTTP 200\)/i);
+    }
+
+    // 3. HTTP 200 JSON missing token/user does not grant session
+    const incomplete200Res = new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const incompleteOutcome = await parseAuthLoginResponse(incomplete200Res);
+    expect(incompleteOutcome.ok).toBe(false);
+    if (!incompleteOutcome.ok) {
+      expect(incompleteOutcome.error).toMatch(/valid session credentials/i);
+    }
+
+    // 4. HTTP 401 and 503 surface safe error messages cleanly
+    const err401 = new Response(JSON.stringify({ ok: false, error: 'Invalid credentials.' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(await parseAuthLoginResponse(err401)).toEqual({
+      ok: false,
+      error: 'Invalid credentials.',
+    });
+
+    const err503 = new Response(
+      JSON.stringify({ ok: false, error: 'Authentication is not configured on the server.' }),
+      { status: 503, headers: { 'Content-Type': 'application/json' } }
+    );
+    expect(await parseAuthLoginResponse(err503)).toEqual({
+      ok: false,
+      error: 'Authentication is not configured on the server.',
+    });
   });
 
   it('defaults trust proxy to false, enforces loopback-only HTTP exceptions with HTTPS APP_URL in non-production, blocks remote HTTP & spoofing, and enforces canonical APP_URL in production', async () => {

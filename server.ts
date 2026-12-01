@@ -4093,23 +4093,24 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.post('/api/auth/login', validateOriginAndCsrf, authLimiter, (req: Request, res: Response) => {
     if (!authManager.hasAnyAccount()) {
-      res.status(503).json({ error: 'Authentication is not configured on the server.' });
+      res.status(503).json({ ok: false, error: 'Authentication is not configured on the server.' });
       return;
     }
 
     const parsed = AuthLoginSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Validation failed', details: parsed.error.issues.map((i) => i.message) });
+      res.status(400).json({ ok: false, error: 'Validation failed', details: parsed.error.issues.map((i) => i.message) });
       return;
     }
 
     const session = authManager.authenticate(parsed.data.passcode, parsed.data.username);
     if (!session) {
-      res.status(401).json({ error: 'Invalid credentials.' });
+      res.status(401).json({ ok: false, error: 'Invalid credentials.' });
       return;
     }
 
-    res.json({
+    res.status(200).json({
+      ok: true,
       token: session.token,
       user: {
         username: session.username,

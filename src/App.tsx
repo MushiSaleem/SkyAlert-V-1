@@ -25,6 +25,7 @@ import { TeamsCardPreviewModal } from './components/TeamsCardPreviewModal';
 import { IngestNewsModal } from './components/IngestNewsModal';
 import { TeamsConnectionBanner } from './components/TeamsConnectionBanner';
 import { soundEngine } from './utils/audioAlert';
+import { parseAuthLoginResponse } from './utils/authClient';
 import {
   computeWallboardOverview,
   projectWallboardIncident,
@@ -181,10 +182,20 @@ export default function App() {
   const refreshAuthStatus = useCallback(async () => {
     setAuthStatusLoading(true);
     try {
-      const res = await fetch('/api/auth/status');
+      const res = await fetch('/api/auth/status', {
+        headers: { Accept: 'application/json' },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.toLowerCase().includes('application/json')) {
+        setAuthConfigured(false);
+        setAuthError(
+          `Authentication status endpoint returned an unexpected non-JSON response (HTTP ${res.status}).`
+        );
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
-        setAuthConfigured(Boolean(data.authConfigured));
+        setAuthConfigured(Boolean(data?.authConfigured));
       }
     } catch {
       // Preserve auth gate on transient network failure
@@ -294,20 +305,21 @@ export default function App() {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: {
+          Accept: 'application/json',
           'Content-Type': 'application/json',
           'X-Requested-With': 'SkyAlert-UI',
         },
         body: JSON.stringify(payload),
       });
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.token || !data.user) {
-        setAuthError(data.error || `Authentication failed (HTTP ${res.status}).`);
+      const outcome = await parseAuthLoginResponse(res);
+      if (outcome.ok === false) {
+        setAuthError(outcome.error);
         return;
       }
 
-      setAuthToken(data.token);
-      setCurrentUser(data.user);
+      setAuthToken(outcome.token);
+      setCurrentUser(outcome.user);
       setLoginPasscode('');
     } catch {
       setAuthError('Unable to reach authentication service.');
