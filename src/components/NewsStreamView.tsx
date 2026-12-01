@@ -1,5 +1,11 @@
-import React, { useState } from 'react';
-import { IngestedNewsItem, PublicSystemDaemonConfig, UserRole } from '../types/alert';
+import React, { useMemo, useState } from 'react';
+import {
+  IngestedNewsItem,
+  InternalBroadcast,
+  PublicSystemDaemonConfig,
+  UserRole,
+  WallboardVerificationState,
+} from '../types/alert';
 import {
   Flame,
   CloudLightning,
@@ -20,62 +26,170 @@ import {
   Copy,
   Activity,
   Plane,
+  Megaphone,
+  MapPin,
+  Clock,
 } from 'lucide-react';
 import { formatWhatsAppNotification } from '../utils/notificationFormatters';
+import {
+  deriveVerificationState,
+  extractAffectedAirlines,
+  formatDelayCancellationSummary,
+  formatDisruptionType,
+  resolveAirportInfo,
+} from '../utils/wallboardUtils';
 
 interface NewsStreamViewProps {
   newsItems: IngestedNewsItem[];
   config: PublicSystemDaemonConfig;
   userRole: UserRole;
   selectedItem: IngestedNewsItem | null;
+  broadcasts?: InternalBroadcast[];
   onSelectItem: (item: IngestedNewsItem) => void;
   onOpenTeamsPreview: (item: IngestedNewsItem) => void;
   onDispatchToTeams: (itemId: string) => void;
   onDispatchToWhatsApp?: (itemId: string) => void;
   onDispatchToEmail?: (itemId: string) => void;
   onResolveItem?: (itemId: string, note?: string) => void;
+  onIssueBroadcast?: (item: IngestedNewsItem) => void;
+  onViewBroadcasts?: () => void;
   isDispatching: string | null;
   isDispatchingWhatsApp?: string | null;
   isDispatchingEmail?: string | null;
+}
+
+function formatUtcShort(iso: string | null | undefined): string {
+  if (!iso) return 'Not yet verified';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Not yet verified';
+  return d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+}
+
+function verificationLabel(state: WallboardVerificationState): string {
+  switch (state) {
+    case 'CONFIRMED':
+      return 'CONFIRMED';
+    case 'REPORTED':
+      return 'REPORTED';
+    case 'UNDER_VERIFICATION':
+      return 'UNDER VERIFICATION';
+    case 'RESOLVED':
+      return 'RESOLVED';
+  }
+}
+
+function verificationBadgeClasses(state: WallboardVerificationState): string {
+  switch (state) {
+    case 'CONFIRMED':
+      return 'border-emerald-600/60 bg-emerald-950/50 text-emerald-200';
+    case 'REPORTED':
+      return 'border-dashed border-sky-500/60 bg-sky-950/35 text-sky-200';
+    case 'UNDER_VERIFICATION':
+      return 'border-dashed border-amber-500/70 bg-amber-950/40 text-amber-200';
+    case 'RESOLVED':
+      return 'border-emerald-600/60 bg-emerald-950/50 text-emerald-200';
+  }
+}
+
+function severityBadgeClasses(severity: IngestedNewsItem['severity'], isResolved: boolean): string {
+  if (isResolved) {
+    return 'border-emerald-700/70 bg-emerald-950/50 text-emerald-200';
+  }
+  switch (severity) {
+    case 'CRITICAL':
+      return 'border-red-600/80 bg-red-950/70 text-red-100';
+    case 'HIGH':
+      return 'border-amber-600/75 bg-amber-950/60 text-amber-100';
+    case 'MEDIUM':
+      return 'border-sky-600/60 bg-sky-950/50 text-sky-200';
+    case 'LOW':
+    default:
+      return 'border-slate-700 bg-slate-900 text-slate-300';
+  }
+}
+
+function cardContainerClasses(
+  item: IngestedNewsItem,
+  isSelected: boolean
+): string {
+  const isResolved = item.status === 'RESOLVED';
+  const topAccent = isResolved
+    ? 'border-t-2 border-t-emerald-500/80'
+    : item.severity === 'CRITICAL'
+    ? 'border-t-2 border-t-red-500'
+    : item.severity === 'HIGH'
+    ? 'border-t-2 border-t-amber-500'
+    : item.severity === 'MEDIUM'
+    ? 'border-t-2 border-t-sky-500/80'
+    : 'border-t-2 border-t-slate-600';
+
+  if (isSelected) {
+    return `${topAccent} bg-[#121e33] border-x-sky-400/50 border-b-sky-400/50 shadow-lg`;
+  }
+  if (isResolved) {
+    return `${topAccent} bg-[#0b1420] border-x-slate-800 border-b-slate-800 hover:bg-[#0f1a29]`;
+  }
+  if (item.severity === 'CRITICAL') {
+    return `${topAccent} bg-[#111624] border-x-red-900/60 border-b-red-900/60 hover:bg-[#151c2e]`;
+  }
+  return `${topAccent} bg-[#0b1220] border-x-slate-800 border-b-slate-800 hover:bg-[#10192b]`;
 }
 
 export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
   newsItems,
   userRole,
   selectedItem,
+  broadcasts = [],
   onSelectItem,
   onOpenTeamsPreview,
   onDispatchToTeams,
   onDispatchToWhatsApp,
   onDispatchToEmail,
   onResolveItem,
+  onIssueBroadcast,
+  onViewBroadcasts,
   isDispatching,
   isDispatchingWhatsApp,
   isDispatchingEmail,
 }) => {
   const canOperate = userRole === 'ADMIN' || userRole === 'OPERATOR';
-  const [activeTab, setActiveTab] = useState<'BROADCAST_OUTBOX' | 'RESOLVED' | 'TRACKED_DEDUP' | 'NOISE_QUARANTINE' | 'ALL_FEEDS'>('BROADCAST_OUTBOX');
-  const [sourceCategoryFilter, setSourceCategoryFilter] = useState<'ALL' | 'JAPAN_SEISMIC' | 'GDACS_DISASTER' | 'NOAA_WEATHER' | 'IATA_OPS' | 'AIRLINE_FLEET' | 'VOLCANO' | 'PSS_IT'>('ALL');
+  const [activeTab, setActiveTab] = useState<
+    'BROADCAST_OUTBOX' | 'RESOLVED' | 'TRACKED_DEDUP' | 'NOISE_QUARANTINE' | 'ALL_FEEDS'
+  >('BROADCAST_OUTBOX');
+  const [sourceCategoryFilter, setSourceCategoryFilter] = useState<
+    'ALL' | 'JAPAN_SEISMIC' | 'GDACS_DISASTER' | 'NOAA_WEATHER' | 'IATA_OPS' | 'AIRLINE_FLEET' | 'VOLCANO' | 'PSS_IT'
+  >('ALL');
   const [filterQuery, setFilterQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const broadcastsByIncidentId = useMemo(() => {
+    const map = new Map<string, InternalBroadcast[]>();
+    for (const bc of broadcasts) {
+      if (bc.status === 'CANCELLED') continue;
+      const list = map.get(bc.linkedIncidentId) || [];
+      list.push(bc);
+      map.set(bc.linkedIncidentId, list);
+    }
+    return map;
+  }, [broadcasts]);
 
   const getSourceIcon = (category: IngestedNewsItem['sourceCategory']) => {
     switch (category) {
       case 'EARTHQUAKE_SEISMIC':
-        return <Activity className="w-3.5 h-3.5 text-amber-400" />;
+        return <Activity className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
       case 'IATA_AIRLINE_OPS':
-        return <Plane className="w-3.5 h-3.5 text-sky-400" />;
+        return <Plane className="w-3.5 h-3.5 text-sky-400 shrink-0" />;
       case 'VOLCANO_VAAC':
-        return <Flame className="w-3.5 h-3.5 text-orange-400" />;
+        return <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
       case 'INFRASTRUCTURE':
-        return <ServerCrash className="w-3.5 h-3.5 text-red-400" />;
+        return <ServerCrash className="w-3.5 h-3.5 text-red-400 shrink-0" />;
       case 'METEOROLOGY':
-        return <CloudLightning className="w-3.5 h-3.5 text-cyan-400" />;
+        return <CloudLightning className="w-3.5 h-3.5 text-cyan-400 shrink-0" />;
       case 'NOTAM':
-        return <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />;
+        return <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
       case 'NEWS_WIRE':
       default:
-        return <Radio className="w-3.5 h-3.5 text-slate-400" />;
+        return <Radio className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
     }
   };
 
@@ -91,25 +205,50 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
     }
 
     if (sourceCategoryFilter === 'JAPAN_SEISMIC') {
-      const isJapan = item.headline.toLowerCase().includes('japan') || item.sourceCategory === 'EARTHQUAKE_SEISMIC' || item.impactedAirports.some(a => ['HND', 'NRT', 'SDJ', 'KIX'].includes(a));
+      const isJapan =
+        item.headline.toLowerCase().includes('japan') ||
+        item.sourceCategory === 'EARTHQUAKE_SEISMIC' ||
+        item.impactedAirports.some((a) => ['HND', 'NRT', 'SDJ', 'KIX'].includes(a));
       if (!isJapan) return false;
     } else if (sourceCategoryFilter === 'GDACS_DISASTER') {
-      const isGdacs = item.source.toLowerCase().includes('gdacs') || item.headline.toLowerCase().includes('gdacs') || item.sourceCategory === 'EARTHQUAKE_SEISMIC' || item.sourceCategory === 'VOLCANO_VAAC';
+      const isGdacs =
+        item.source.toLowerCase().includes('gdacs') ||
+        item.headline.toLowerCase().includes('gdacs') ||
+        item.sourceCategory === 'EARTHQUAKE_SEISMIC' ||
+        item.sourceCategory === 'VOLCANO_VAAC';
       if (!isGdacs) return false;
     } else if (sourceCategoryFilter === 'NOAA_WEATHER') {
-      const isWeather = item.sourceCategory === 'METEOROLOGY' || item.source.toLowerCase().includes('noaa') || item.source.toLowerCase().includes('hurricane') || item.source.toLowerCase().includes('observatory');
+      const isWeather =
+        item.sourceCategory === 'METEOROLOGY' ||
+        item.source.toLowerCase().includes('noaa') ||
+        item.source.toLowerCase().includes('hurricane') ||
+        item.source.toLowerCase().includes('observatory');
       if (!isWeather) return false;
     } else if (sourceCategoryFilter === 'IATA_OPS') {
       const isIata = item.sourceCategory === 'IATA_AIRLINE_OPS' || item.source.toLowerCase().includes('iata');
       if (!isIata) return false;
     } else if (sourceCategoryFilter === 'AIRLINE_FLEET') {
-      const isFleet = item.headline.toLowerCase().includes('fleet') || item.headline.toLowerCase().includes('airline') || item.source.toLowerCase().includes('delta') || item.source.toLowerCase().includes('simpleflying');
+      const isFleet =
+        item.headline.toLowerCase().includes('fleet') ||
+        item.headline.toLowerCase().includes('airline') ||
+        item.source.toLowerCase().includes('delta') ||
+        item.source.toLowerCase().includes('simpleflying');
       if (!isFleet) return false;
     } else if (sourceCategoryFilter === 'VOLCANO') {
       if (item.sourceCategory !== 'VOLCANO_VAAC') return false;
     } else if (sourceCategoryFilter === 'PSS_IT') {
       const h = (item.headline + ' ' + item.source + ' ' + (item.sourceFeedKey || '')).toLowerCase();
-      const isPss = h.includes('sabre') || h.includes('amadeus') || h.includes('altea') || h.includes('altéa') || h.includes('navitaire') || h.includes('sita') || h.includes('pss_it') || h.includes('system outage') || h.includes('it outage') || h.includes('it woes');
+      const isPss =
+        h.includes('sabre') ||
+        h.includes('amadeus') ||
+        h.includes('altea') ||
+        h.includes('altéa') ||
+        h.includes('navitaire') ||
+        h.includes('sita') ||
+        h.includes('pss_it') ||
+        h.includes('system outage') ||
+        h.includes('it outage') ||
+        h.includes('it woes');
       if (!isPss) return false;
     }
 
@@ -124,7 +263,9 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
     return true;
   });
 
-  const outboxCount = newsItems.filter((i) => !i.isFilteredOut && !i.isDuplicateDropped && i.status !== 'RESOLVED').length;
+  const outboxCount = newsItems.filter(
+    (i) => !i.isFilteredOut && !i.isDuplicateDropped && i.status !== 'RESOLVED'
+  ).length;
   const resolvedCount = newsItems.filter((i) => i.status === 'RESOLVED').length;
   const dedupCount = newsItems.filter((i) => i.isDuplicateDropped).length;
   const noiseCount = newsItems.filter((i) => i.isFilteredOut).length;
@@ -137,388 +278,425 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
   };
 
   return (
-    <div className="rounded-3xl bg-white/[0.03] backdrop-blur-2xl border border-white/[0.08] shadow-[0_20px_50px_rgba(0,0,0,0.5)] p-5 md:p-7 space-y-6">
-      {/* Navigation Tabs and Search Filter */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/[0.06] pb-4">
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <button
-            onClick={() => setActiveTab('BROADCAST_OUTBOX')}
-            className={`px-3.5 py-2 rounded-xl border font-medium flex items-center gap-2 transition-all ${
-              activeTab === 'BROADCAST_OUTBOX'
-                ? 'bg-white/[0.08] border-white/[0.2] text-white shadow-sm'
-                : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Send className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Active Outbox</span>
-            <span className="font-mono text-[11px] text-slate-300">· {outboxCount}</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('RESOLVED')}
-            className={`px-3.5 py-2 rounded-xl border font-medium flex items-center gap-2 transition-all ${
-              activeTab === 'RESOLVED'
-                ? 'bg-white/[0.08] border-white/[0.2] text-white shadow-sm'
-                : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Resolved (Silent)</span>
-            <span className="font-mono text-[11px] text-slate-300">· {resolvedCount}</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('TRACKED_DEDUP')}
-            className={`px-3.5 py-2 rounded-xl border font-medium flex items-center gap-2 transition-all ${
-              activeTab === 'TRACKED_DEDUP'
-                ? 'bg-white/[0.08] border-white/[0.2] text-white shadow-sm'
-                : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-sky-400" />
-            <span>Tracked (Severity Unchanged — Suppressed)</span>
-            <span className="font-mono text-[11px] text-slate-300">· {dedupCount}</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('NOISE_QUARANTINE')}
-            className={`px-3.5 py-2 rounded-xl border font-medium flex items-center gap-2 transition-all ${
-              activeTab === 'NOISE_QUARANTINE'
-                ? 'bg-white/[0.08] border-white/[0.2] text-white shadow-sm'
-                : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Filter className="w-3.5 h-3.5 text-amber-400" />
-            <span>Noise Quarantine (Ramp / Baggage)</span>
-            <span className="font-mono text-[11px] text-slate-300">· {noiseCount}</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('ALL_FEEDS')}
-            className={`px-3.5 py-2 rounded-xl border font-medium flex items-center gap-2 transition-all ${
-              activeTab === 'ALL_FEEDS'
-                ? 'bg-white/[0.08] border-white/[0.2] text-white shadow-sm'
-                : 'bg-transparent border-transparent text-slate-500 hover:text-slate-300'
-            }`}
-          >
-            <span>All Ingested</span>
-            <span className="font-mono text-[11px] text-slate-400">· {newsItems.length}</span>
-          </button>
+    <section
+      aria-label="Active Disruption Incidents"
+      className="rounded-xl bg-[#0d1523] border border-slate-800 p-4 sm:p-5 md:p-6 space-y-5"
+    >
+      {/* Section Header & Search */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+        <div>
+          <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+            Operational Incident Feed
+          </div>
+          <h2 className="text-lg md:text-xl font-semibold text-white tracking-tight">
+            Active Disruptions &amp; Verification Stream
+          </h2>
         </div>
 
-        <div className="w-full md:w-64">
+        <div className="w-full lg:w-72">
           <input
             type="text"
             value={filterQuery}
             onChange={(e) => setFilterQuery(e.target.value)}
-            placeholder="Search headline, hub, source..."
-            className="w-full px-3.5 py-2 bg-black/40 border border-white/[0.08] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-white/[0.25]"
+            placeholder="Filter by airport code, headline, source..."
+            className="w-full px-3.5 py-2 bg-[#08101c] border border-slate-700 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
           />
         </div>
       </div>
 
-      {/* Domain Quick Filters (Japan Earthquakes, IATA Ops, Airline Fleet, Volcanic Ash) */}
-      <div className="flex flex-wrap items-center gap-1.5 text-xs -mt-2">
-        <span className="text-[11px] font-medium text-slate-400 mr-1">Filter Feeds:</span>
+      {/* Stream Scope Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/80 pb-3 text-xs">
         <button
-          onClick={() => setSourceCategoryFilter('ALL')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors ${
-            sourceCategoryFilter === 'ALL'
-              ? 'bg-white/10 border-white/20 text-white font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
+          type="button"
+          onClick={() => setActiveTab('BROADCAST_OUTBOX')}
+          className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-2 border transition-colors ${
+            activeTab === 'BROADCAST_OUTBOX'
+              ? 'bg-slate-800 border-slate-600 text-white'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
           }`}
         >
-          All Feeds
+          <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+          <span>Active Incidents</span>
+          <span className="font-mono text-[11px] text-slate-300 tabular-nums">{outboxCount}</span>
         </button>
+
         <button
-          onClick={() => setSourceCategoryFilter('JAPAN_SEISMIC')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
-            sourceCategoryFilter === 'JAPAN_SEISMIC'
-              ? 'bg-amber-500/20 border-amber-500/40 text-amber-300 font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-amber-200'
+          type="button"
+          onClick={() => setActiveTab('RESOLVED')}
+          className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-2 border transition-colors ${
+            activeTab === 'RESOLVED'
+              ? 'bg-slate-800 border-slate-600 text-white'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
           }`}
         >
-          <span>🇯🇵 Japan Earthquakes & Hubs</span>
+          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+          <span>Resolved</span>
+          <span className="font-mono text-[11px] text-slate-300 tabular-nums">{resolvedCount}</span>
         </button>
+
         <button
-          onClick={() => setSourceCategoryFilter('GDACS_DISASTER')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
-            sourceCategoryFilter === 'GDACS_DISASTER'
-              ? 'bg-rose-500/20 border-rose-500/40 text-rose-300 font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-rose-200'
+          type="button"
+          onClick={() => setActiveTab('TRACKED_DEDUP')}
+          className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-2 border transition-colors ${
+            activeTab === 'TRACKED_DEDUP'
+              ? 'bg-slate-800 border-slate-600 text-white'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
           }`}
         >
-          <span>🌍 GDACS Disasters (UN/EU)</span>
+          <ShieldCheck className="w-3.5 h-3.5 text-sky-400" />
+          <span>Tracked / Suppressed</span>
+          <span className="font-mono text-[11px] text-slate-300 tabular-nums">{dedupCount}</span>
         </button>
+
         <button
-          onClick={() => setSourceCategoryFilter('NOAA_WEATHER')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
-            sourceCategoryFilter === 'NOAA_WEATHER'
-              ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300 font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-cyan-200'
+          type="button"
+          onClick={() => setActiveTab('NOISE_QUARANTINE')}
+          className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-2 border transition-colors ${
+            activeTab === 'NOISE_QUARANTINE'
+              ? 'bg-slate-800 border-slate-600 text-white'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
           }`}
         >
-          <span>🌀 NOAA Hurricanes & Storms</span>
+          <Filter className="w-3.5 h-3.5 text-slate-400" />
+          <span>Noise Quarantine</span>
+          <span className="font-mono text-[11px] text-slate-300 tabular-nums">{noiseCount}</span>
         </button>
+
         <button
-          onClick={() => setSourceCategoryFilter('IATA_OPS')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
-            sourceCategoryFilter === 'IATA_OPS'
-              ? 'bg-sky-500/20 border-sky-500/40 text-sky-300 font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-sky-200'
+          type="button"
+          onClick={() => setActiveTab('ALL_FEEDS')}
+          className={`px-3 py-1.5 rounded-lg font-medium flex items-center gap-2 border transition-colors ${
+            activeTab === 'ALL_FEEDS'
+              ? 'bg-slate-800 border-slate-600 text-white'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
           }`}
         >
-          <span>🌐 IATA Operations</span>
-        </button>
-        <button
-          onClick={() => setSourceCategoryFilter('AIRLINE_FLEET')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
-            sourceCategoryFilter === 'AIRLINE_FLEET'
-              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-emerald-200'
-          }`}
-        >
-          <span>✈️ Airline & Fleet Directives</span>
-        </button>
-        <button
-          onClick={() => setSourceCategoryFilter('VOLCANO')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
-            sourceCategoryFilter === 'VOLCANO'
-              ? 'bg-orange-500/20 border-orange-500/40 text-orange-300 font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-orange-200'
-          }`}
-        >
-          <span>🌋 Volcanic Ash / VAAC</span>
-        </button>
-        <button
-          onClick={() => setSourceCategoryFilter('PSS_IT')}
-          className={`px-2.5 py-1 rounded-lg border text-xs transition-colors flex items-center gap-1.5 ${
-            sourceCategoryFilter === 'PSS_IT'
-              ? 'bg-violet-500/20 border-violet-500/40 text-violet-300 font-medium shadow-sm'
-              : 'bg-transparent border-transparent text-slate-400 hover:text-violet-200'
-          }`}
-        >
-          <span>🖥️ Sabre / Amadeus Altéa / IT</span>
+          <span>All Ingested</span>
+          <span className="font-mono text-[11px] text-slate-300 tabular-nums">{newsItems.length}</span>
         </button>
       </div>
 
-      {/* Stream Items List */}
-      <div className="space-y-3.5">
-        {filteredItems.length === 0 ? (
-          <div className="py-12 text-center text-xs text-slate-400">
-            No items in this category. System is actively listening for global aviation updates.
-          </div>
-        ) : (
-          filteredItems.map((item) => {
+      {/* Domain Quick Filters (Clean, zero emojis) */}
+      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <span className="text-[11px] font-mono uppercase tracking-wider text-slate-400 mr-1">
+          Domain:
+        </span>
+        {(
+          [
+            { key: 'ALL', label: 'All Feeds' },
+            { key: 'JAPAN_SEISMIC', label: 'Japan Seismic' },
+            { key: 'GDACS_DISASTER', label: 'GDACS Disasters' },
+            { key: 'NOAA_WEATHER', label: 'NOAA Weather' },
+            { key: 'IATA_OPS', label: 'IATA Operations' },
+            { key: 'AIRLINE_FLEET', label: 'Airline & Fleet' },
+            { key: 'VOLCANO', label: 'Volcanic Ash / VAAC' },
+            { key: 'PSS_IT', label: 'Sabre / Amadeus IT' },
+          ] as const
+        ).map((cat) => (
+          <button
+            key={cat.key}
+            type="button"
+            onClick={() => setSourceCategoryFilter(cat.key)}
+            className={`px-2.5 py-1 rounded-md border text-xs transition-colors ${
+              sourceCategoryFilter === cat.key
+                ? 'bg-sky-950/60 border-sky-600/60 text-sky-100 font-medium'
+                : 'bg-[#09101b] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+            }`}
+          >
+            {cat.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Incident Cards Grid */}
+      {filteredItems.length === 0 ? (
+        <div className="rounded-lg border border-slate-800 bg-[#09101b] py-12 px-4 text-center text-sm text-slate-400">
+          No incidents match the selected view. Monitoring global aviation telemetry feeds.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          {filteredItems.map((item) => {
             const isSelected = selectedItem?.id === item.id;
-            const isCrit = item.severity === 'CRITICAL';
-            const isHigh = item.severity === 'HIGH';
-            const isMed = item.severity === 'MEDIUM';
+            const isResolved = item.status === 'RESOLVED';
+            const { verificationState, verificationConfidence } = deriveVerificationState(item);
+            const delaySummary = formatDelayCancellationSummary(item);
+            const airlines = extractAffectedAirlines(item);
+            const airports = (item.impactedAirports || [])
+              .filter((c) => typeof c === 'string' && c.trim().length > 0)
+              .map(resolveAirportInfo);
+            const primaryAirport = airports[0] || null;
+            const extraAirports = airports.slice(1).map((a) => a.code);
+            const disruptionType = formatDisruptionType(item.sourceCategory);
+            const linkedBroadcasts = broadcastsByIncidentId.get(item.id) || [];
+            const activeBroadcast = linkedBroadcasts.find((b) => b.status === 'PUBLISHED') || linkedBroadcasts[0] || null;
+            const lastUpdatedTs = formatUtcShort(item.resolvedAt || item.ingestedAt || item.publishedAt);
 
             return (
-              <div
+              <article
                 key={item.id}
                 onClick={() => onSelectItem(item)}
-                className={`group relative rounded-2xl border transition-all p-4 md:p-5 cursor-pointer ${
+                className={`group rounded-xl border p-4 sm:p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer ${cardContainerClasses(
+                  item,
                   isSelected
-                    ? 'bg-white/[0.06] border-white/[0.2] shadow-xl'
-                    : 'bg-black/20 hover:bg-white/[0.03] border-white/[0.06]'
-                }`}
+                )}`}
               >
-                {/* Header row with unboxed metadata */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-2">
-                  <div className="flex items-center gap-2 text-slate-400">
-                    <span className="flex items-center gap-1.5 font-medium text-slate-300">
-                      {getSourceIcon(item.sourceCategory)}
-                      {item.source}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono text-slate-400">
-                      {new Date(item.ingestedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} UTC
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={`font-semibold tracking-wider ${
-                        isCrit
-                          ? 'text-red-400'
-                          : isHigh
-                          ? 'text-orange-400'
-                          : isMed
-                          ? 'text-amber-400'
-                          : 'text-slate-400'
-                      }`}
-                    >
-                      {item.severity}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono text-slate-400">Score {item.priorityScore}/100</span>
-                  </div>
-
-                  {/* Fingerprint / Dedup / Resolved Status Marker */}
-                  <div className="text-[11px] font-mono text-slate-400">
-                    {item.status === 'RESOLVED' ? (
-                      <span className="text-emerald-400 flex items-center gap-1 font-medium">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        {item.autoResolved
-                          ? `Auto-Resolved (${item.previousSeverity || 'ACTIVE'} → NORMAL)`
-                          : 'Resolved · Silent'}
+                <div className="space-y-3">
+                  {/* Row 1: Severity + Verification State + Incident Status */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 font-mono">
+                      <span
+                        className={`px-2 py-0.5 rounded border font-bold tracking-wide ${severityBadgeClasses(
+                          item.severity,
+                          isResolved
+                        )}`}
+                      >
+                        {item.severity}
                       </span>
-                    ) : item.isDuplicateDropped ? (
-                      <span className="text-sky-400 flex items-center gap-1 font-medium">
-                        <ShieldCheck className="w-3.5 h-3.5" /> Tracked · Severity Unchanged (Suppressed)
+                      <span
+                        className={`px-2 py-0.5 rounded border font-semibold ${verificationBadgeClasses(
+                          verificationState
+                        )}`}
+                      >
+                        {verificationLabel(verificationState)}
                       </span>
-                    ) : item.isFilteredOut ? (
-                      <span className="text-amber-400">Low Noise Intercepted</span>
-                    ) : (
-                      <span className="text-emerald-400 flex items-center gap-1">
-                        <Check className="w-3 h-3" /> Pushed to Protected Lines
+                    </div>
+
+                    <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <span
+                        className={`font-semibold ${
+                          isResolved
+                            ? 'text-emerald-300'
+                            : item.isDuplicateDropped
+                            ? 'text-sky-300'
+                            : item.isFilteredOut
+                            ? 'text-amber-300'
+                            : 'text-slate-200'
+                        }`}
+                      >
+                        {isResolved
+                          ? item.autoResolved
+                            ? 'RESOLVED (AUTO)'
+                            : 'RESOLVED'
+                          : item.isDuplicateDropped
+                          ? 'SUPPRESSED (DEDUP)'
+                          : item.isFilteredOut
+                          ? 'QUARANTINED'
+                          : 'ACTIVE INCIDENT'}
                       </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Main Headline */}
-                <h3 className="text-sm md:text-base font-medium text-white group-hover:text-cyan-200 transition-colors leading-snug">
-                  {item.headline}
-                </h3>
-
-                {/* Summary */}
-                <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
-                  {item.summary}
-                </p>
-
-                {/* Resolved banner if incident is cleared */}
-                {item.status === 'RESOLVED' && (
-                  <div className="mt-2.5 p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/20 text-xs flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-semibold text-emerald-300">
-                        {item.autoResolved ? 'Auto-Resolved · Feed Normalized: ' : 'Resolved & Silent: '}
-                      </span>
-                      <span className="text-slate-300">{item.resolutionNote || 'Operational issue resolved. Normal flight scheduling and runway flow resumed.'}</span>
-                      {item.resolvedAt && (
-                        <span className="text-slate-400 font-mono text-[11px] block mt-0.5">
-                          Resolved at {new Date(item.resolvedAt).toUTCString()}
-                        </span>
-                      )}
                     </div>
                   </div>
-                )}
 
-                {/* Cross-Verification Provenance */}
-                {((item.verifiedBy && item.verifiedBy.length > 0) || item.verificationStatus === 'MANUAL_UNVERIFIED' || item.isManualEntry) && (
-                  <div className="mt-2 text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-2">
-                    <span
-                      className={`font-semibold inline-flex items-center gap-1 ${
-                        item.verificationStatus === 'MANUAL_UNVERIFIED' || item.isManualEntry
-                          ? 'text-amber-300'
-                          : item.verificationStatus === 'CROSS_VERIFIED'
-                          ? 'text-emerald-400'
-                          : item.verificationStatus === 'MULTI_WIRE_CONFIRMED'
-                          ? 'text-sky-400'
-                          : 'text-cyan-300'
+                  {/* Row 2: Airport / Location + Disruption Type */}
+                  <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-slate-800/80">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-sm sm:text-base font-bold text-white leading-snug">
+                        <MapPin className="w-4 h-4 text-sky-400 shrink-0" />
+                        {primaryAirport ? (
+                          <span className="truncate">
+                            <span className="font-mono text-sky-300">{primaryAirport.code}</span>
+                            <span className="text-slate-500 mx-1.5">·</span>
+                            <span>{primaryAirport.name}</span>
+                            {extraAirports.length > 0 && (
+                              <span className="ml-1.5 text-xs font-mono font-normal text-slate-300">
+                                (+{extraAirports.length}: {extraAirports.slice(0, 3).join(', ')})
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span>{item.impactedFIRs[0] || 'Regional / Multi-Hub Airspace'}</span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-400 mt-0.5 pl-5.5">
+                        {primaryAirport
+                          ? `${primaryAirport.country} · ${primaryAirport.region}`
+                          : item.impactedFIRs.length > 0
+                          ? item.impactedFIRs.join(' · ')
+                          : 'Location scope not yet verified'}
+                      </div>
+                    </div>
+
+                    <div className="text-xs font-medium text-slate-200 bg-[#08101d] border border-slate-800 px-2.5 py-1 rounded-md shrink-0">
+                      {disruptionType}
+                    </div>
+                  </div>
+
+                  {/* Row 3: Primary Headline & Operational Summary */}
+                  <div className="space-y-1.5">
+                    <h3 className="text-base sm:text-lg font-semibold text-white group-hover:text-sky-200 transition-colors leading-snug">
+                      {item.headline}
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed line-clamp-3">
+                      {item.summary}
+                    </p>
+                  </div>
+
+                  {/* Resolved Details Banner */}
+                  {isResolved && (
+                    <div className="p-2.5 rounded-lg bg-emerald-950/25 border border-emerald-700/40 text-xs flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      <div>
+                        <span className="font-semibold text-emerald-200">
+                          {item.autoResolved ? 'Auto-Resolved · Feed Normalized: ' : 'Resolved: '}
+                        </span>
+                        <span className="text-slate-300">
+                          {item.resolutionNote || 'Normal flight scheduling and runway flow resumed.'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Row 4: Structured Operational Fact Grid (Zero fabricated numbers) */}
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5 rounded-lg bg-[#080f1b] border border-slate-800/80 p-3 text-xs">
+                    <div>
+                      <dt className="text-[11px] text-slate-400">Operational Impact</dt>
+                      <dd
+                        className={`mt-0.5 font-mono tabular-nums ${
+                          delaySummary.verified
+                            ? 'text-white font-semibold'
+                            : delaySummary.text === 'Not yet verified'
+                            ? 'text-amber-200/90'
+                            : 'text-slate-200'
+                        }`}
+                      >
+                        {delaySummary.text}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-[11px] text-slate-400">Airlines Affected</dt>
+                      <dd
+                        className={`mt-0.5 ${
+                          airlines.length > 0 ? 'text-slate-100 font-medium' : 'text-amber-200/90'
+                        }`}
+                      >
+                        {airlines.length > 0 ? airlines.join(', ') : 'Not yet verified'}
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-[11px] text-slate-400">Source &amp; Verification Confidence</dt>
+                      <dd className="mt-0.5 text-slate-200 flex items-center gap-1.5 truncate" title={`${item.source} — ${verificationConfidence}`}>
+                        {getSourceIcon(item.sourceCategory)}
+                        <span className="truncate">
+                          {item.source} · {verificationConfidence}
+                        </span>
+                      </dd>
+                    </div>
+
+                    <div>
+                      <dt className="text-[11px] text-slate-400">Last Updated</dt>
+                      <dd className="mt-0.5 font-mono tabular-nums text-slate-200 flex items-center gap-1">
+                        <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span>{lastUpdatedTs}</span>
+                        {item.notamCode && (
+                          <span className="text-slate-400 ml-1">· {item.notamCode}</span>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  {/* Row 5: Management Action / Internal Broadcast Response Status */}
+                  {(activeBroadcast || item.recommendedAction) && (
+                    <div
+                      className={`rounded-lg border px-3 py-2.5 text-xs space-y-1.5 ${
+                        activeBroadcast
+                          ? 'border-sky-700/50 bg-sky-950/25'
+                          : 'border-slate-800 bg-[#09101b]'
                       }`}
                     >
-                      {item.verificationStatus === 'MANUAL_UNVERIFIED' || item.isManualEntry ? (
+                      {activeBroadcast ? (
                         <>
-                          <AlertTriangle className="w-3 h-3 text-amber-400" />
-                          <span>Manual Entry (Unverified)</span>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-sky-200 flex items-center gap-1.5">
+                              <Megaphone className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                              <span>Internal Instruction: {activeBroadcast.title}</span>
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-200 tabular-nums">
+                              {activeBroadcast.summary.acknowledgedCount}/
+                              {activeBroadcast.summary.totalRecipients} Acknowledged
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span
+                              className={
+                                activeBroadcast.summary.outstandingCount > 0
+                                  ? 'text-amber-200 font-mono'
+                                  : 'text-emerald-300 font-mono'
+                              }
+                            >
+                              {activeBroadcast.summary.outstandingCount > 0
+                                ? `Outstanding: ${activeBroadcast.summary.outstandingDepartments.join(', ')}`
+                                : 'All target departments acknowledged'}
+                            </span>
+                            {onViewBroadcasts && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onViewBroadcasts();
+                                }}
+                                className="text-sky-300 hover:text-white underline font-medium"
+                              >
+                                Manage Broadcast
+                              </button>
+                            )}
+                          </div>
                         </>
-                      ) : item.verificationStatus === 'CROSS_VERIFIED' ? (
-                        '✓ Cross-Verified'
-                      ) : item.verificationStatus === 'MULTI_WIRE_CONFIRMED' ? (
-                        '✓ Multi-Wire Confirmed'
                       ) : (
-                        '✓ Official Primary'
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="text-slate-300">
+                            <span className="text-slate-400 font-medium">Recommended Action: </span>
+                            <span>{item.recommendedAction}</span>
+                          </div>
+                          {canOperate && onIssueBroadcast && !isResolved && !item.isFilteredOut && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onIssueBroadcast(item);
+                              }}
+                              className="px-2 py-1 rounded bg-sky-950/70 hover:bg-sky-900 border border-sky-700/60 text-sky-200 text-[11px] font-medium whitespace-nowrap shrink-0"
+                            >
+                              Issue Instruction
+                            </button>
+                          )}
+                        </div>
                       )}
-                    </span>
-                    {item.verifiedBy && item.verifiedBy.length > 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-slate-400 truncate max-w-full" title={item.verifiedBy.join(' + ')}>
-                          Sources: {item.verifiedBy.join(' + ')}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {/* Flight Impact Numbers */}
-                <div className="flex flex-wrap items-center gap-4 text-xs font-mono text-slate-400 mt-3 pt-3 border-t border-white/[0.05]">
-                  <div>
-                    <span className="text-slate-500">Delayed:</span>{' '}
-                    <span className="text-white font-medium">
-                      {item.telemetrySource === 'FLIGHTAWARE_LIVE'
-                        ? item.estimatedDelayedFlights.toLocaleString()
-                        : `~${item.estimatedDelayedFlights.toLocaleString()}`}
-                    </span>
-                    {item.telemetrySource === 'FLIGHTAWARE_LIVE' && (
-                      <span className="ml-1 text-[10px] text-emerald-400">(FlightAware Live)</span>
-                    )}
-                  </div>
-                  <span aria-hidden="true">·</span>
-                  <div>
-                    <span className="text-slate-500">Cancellations:</span>{' '}
-                    <span className="text-white font-medium">
-                      {item.telemetrySource === 'FLIGHTAWARE_LIVE'
-                        ? item.estimatedCancelledFlights.toLocaleString()
-                        : `~${item.estimatedCancelledFlights.toLocaleString()}`}
-                    </span>
-                  </div>
-                  <span aria-hidden="true">·</span>
-                  <div>
-                    <span className="text-slate-500">Delay Ripple:</span>{' '}
-                    <span className="text-amber-400 font-medium">+{item.avgDelayMinutes} mins</span>
-                  </div>
-                  {item.impactedAirports.length > 0 && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <div>
-                        <span className="text-slate-500">Hubs:</span>{' '}
-                        <span className="text-slate-300">{item.impactedAirports.join(', ')}</span>
-                      </div>
-                    </>
-                  )}
-                  {item.notamCode && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <div>
-                        <span className="text-slate-500">Ref:</span>{' '}
-                        <span className="text-slate-400">{item.notamCode}</span>
-                      </div>
-                    </>
+                    </div>
                   )}
                 </div>
 
-                {/* Channel Delivery Status Bar & Actions for the 3 Protected Lines */}
-                <div className="flex flex-wrap items-center justify-between gap-3 mt-3 pt-3 border-t border-white/[0.05]">
-                  {/* Delivery Status Badges for the 3 lines */}
+                {/* Card Footer: Channel Outbox Status & Actions */}
+                <div
+                  className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* External Dispatch Status Indicators */}
                   <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-                    {/* WhatsApp Badge */}
-                    <div
-                      className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
                         item.whatsAppDispatch?.dispatched
-                          ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300'
+                          ? 'border-emerald-700/60 bg-emerald-950/35 text-emerald-200'
                           : item.whatsAppDispatch?.status === 'LINK_GENERATED'
-                          ? 'bg-cyan-950/30 border-cyan-500/30 text-cyan-300'
+                          ? 'border-sky-700/60 bg-sky-950/35 text-sky-200'
                           : item.whatsAppDispatch?.status === 'REQUEST_FAILED'
-                          ? 'bg-red-950/30 border-red-500/30 text-red-300'
-                          : 'bg-white/[0.02] border-white/[0.06] text-slate-500'
+                          ? 'border-red-700/60 bg-red-950/35 text-red-200'
+                          : 'border-slate-800 bg-[#08101c] text-slate-400'
                       }`}
                       title={item.whatsAppDispatch?.responseDetail || undefined}
                     >
-                      <Smartphone className="w-3 h-3 text-emerald-400" />
-                      <span>WhatsApp:</span>
+                      <Smartphone className="w-3 h-3 shrink-0" />
                       <span>
+                        WA:{' '}
                         {item.whatsAppDispatch?.dispatched
-                          ? 'Delivered'
+                          ? 'Sent'
                           : item.whatsAppDispatch?.status === 'LINK_GENERATED'
                           ? 'Link Ready'
                           : item.whatsAppDispatch?.status === 'REQUEST_FAILED'
                           ? 'Failed'
                           : item.isDuplicateDropped
                           ? 'Suppressed'
-                          : 'Not Configured'}
+                          : 'Unconfigured'}
                       </span>
                       {item.whatsAppDispatch?.status === 'LINK_GENERATED' &&
                         item.whatsAppDispatch.clickToChatUrl?.startsWith('https://wa.me/') && (
@@ -526,70 +704,68 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                             href={item.whatsAppDispatch.clickToChatUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            className="inline-flex items-center gap-0.5 text-cyan-200 underline hover:text-white ml-1"
+                            className="inline-flex items-center text-sky-200 underline hover:text-white ml-1"
                             title="Open WhatsApp Click-to-Chat draft"
                           >
                             <ExternalLink className="w-3 h-3" />
                           </a>
                         )}
-                    </div>
+                    </span>
 
-                    {/* MS Teams Badge */}
-                    <div
-                      className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
                         item.teamsDispatch?.dispatched
-                          ? 'bg-indigo-950/30 border-[#5059C9]/30 text-indigo-300'
+                          ? 'border-indigo-600/60 bg-indigo-950/40 text-indigo-200'
                           : item.teamsDispatch?.status === 'REQUEST_FAILED'
-                          ? 'bg-red-950/30 border-red-500/30 text-red-300'
-                          : 'bg-white/[0.02] border-white/[0.06] text-slate-500'
+                          ? 'border-red-700/60 bg-red-950/35 text-red-200'
+                          : 'border-slate-800 bg-[#08101c] text-slate-400'
                       }`}
                       title={item.teamsDispatch?.responseDetail || undefined}
                     >
-                      <Send className="w-3 h-3 text-[#5059C9]" />
-                      <span>MS Teams:</span>
+                      <Send className="w-3 h-3 shrink-0" />
                       <span>
+                        Teams:{' '}
                         {item.teamsDispatch?.dispatched
-                          ? 'Delivered'
+                          ? 'Sent'
                           : item.teamsDispatch?.status === 'REQUEST_FAILED'
                           ? 'Failed'
                           : item.isDuplicateDropped
                           ? 'Suppressed'
-                          : 'Not Configured'}
+                          : 'Unconfigured'}
                       </span>
-                    </div>
+                    </span>
 
-                    {/* Email Line Badge */}
-                    <div
-                      className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
                         item.emailDispatch?.dispatched
-                          ? 'bg-sky-950/30 border-sky-500/30 text-sky-300'
+                          ? 'border-sky-700/60 bg-sky-950/35 text-sky-200'
                           : item.emailDispatch?.status === 'REQUEST_FAILED'
-                          ? 'bg-red-950/30 border-red-500/30 text-red-300'
-                          : 'bg-white/[0.02] border-white/[0.06] text-slate-500'
+                          ? 'border-red-700/60 bg-red-950/35 text-red-200'
+                          : 'border-slate-800 bg-[#08101c] text-slate-400'
                       }`}
-                      title={item.emailDispatch?.responseDetail || 'Email transport not configured in Stage 1'}
+                      title={item.emailDispatch?.responseDetail || 'Email transport not configured'}
                     >
-                      <Mail className="w-3 h-3 text-sky-400" />
-                      <span>Email:</span>
+                      <Mail className="w-3 h-3 shrink-0" />
                       <span>
+                        Email:{' '}
                         {item.emailDispatch?.dispatched
-                          ? 'Delivered'
+                          ? 'Sent'
                           : item.emailDispatch?.status === 'REQUEST_FAILED'
                           ? 'Failed'
                           : item.isDuplicateDropped
                           ? 'Suppressed'
-                          : 'Not Configured'}
+                          : 'Unconfigured'}
                       </span>
-                    </div>
+                    </span>
                   </div>
 
-                  {/* Actions */}
-                  <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                  {/* Operator Actions */}
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
+                      type="button"
                       onClick={() => handleCopyText(item)}
-                      className="px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 hover:text-white text-[11px] flex items-center gap-1 border border-white/[0.06] transition-colors"
-                      title="Copy alert notification text"
+                      className="px-2.5 py-1 rounded-md bg-[#08101c] hover:bg-slate-800 text-slate-300 hover:text-white text-[11px] flex items-center gap-1 border border-slate-700 transition-colors"
+                      title="Copy alert briefing text"
                     >
                       {copiedId === item.id ? (
                         <Check className="w-3 h-3 text-emerald-400" />
@@ -600,8 +776,9 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                     </button>
 
                     <button
+                      type="button"
                       onClick={() => onOpenTeamsPreview(item)}
-                      className="px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 hover:text-white text-[11px] flex items-center gap-1 border border-white/[0.06] transition-colors"
+                      className="px-2.5 py-1 rounded-md bg-[#08101c] hover:bg-slate-800 text-slate-300 hover:text-white text-[11px] flex items-center gap-1 border border-slate-700 transition-colors"
                     >
                       <Eye className="w-3 h-3 text-slate-400" />
                       <span>Preview Card</span>
@@ -609,9 +786,10 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
 
                     {canOperate && onResolveItem && item.status !== 'RESOLVED' && !item.isFilteredOut && (
                       <button
+                        type="button"
                         onClick={() => onResolveItem(item.id)}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] flex items-center gap-1 transition-all"
-                        title="Mark this disruption as resolved (silences notifications)"
+                        className="px-2.5 py-1 rounded-md bg-emerald-950/50 hover:bg-emerald-900/60 text-emerald-200 border border-emerald-700/60 text-[11px] flex items-center gap-1 transition-colors"
+                        title="Mark this disruption as resolved"
                       >
                         <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                         <span>Mark Resolved</span>
@@ -620,9 +798,10 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
 
                     {canOperate && onDispatchToWhatsApp && (
                       <button
+                        type="button"
                         onClick={() => onDispatchToWhatsApp(item.id)}
                         disabled={isDispatchingWhatsApp === item.id}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-300 border border-emerald-500/30 text-[11px] flex items-center gap-1 transition-all"
+                        className="px-2.5 py-1 rounded-md bg-[#08101c] hover:bg-emerald-950/50 text-emerald-200 border border-slate-700 hover:border-emerald-700/60 text-[11px] flex items-center gap-1 transition-colors disabled:opacity-50"
                       >
                         {isDispatchingWhatsApp === item.id ? (
                           <RefreshCw className="w-3 h-3 animate-spin" />
@@ -635,14 +814,15 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
 
                     {canOperate && (
                       <button
+                        type="button"
                         onClick={() => onDispatchToTeams(item.id)}
                         disabled={isDispatching === item.id}
-                        className="px-2.5 py-1 rounded-lg bg-[#5059C9]/20 hover:bg-[#5059C9]/30 text-[#9da5ff] border border-[#5059C9]/40 text-[11px] flex items-center gap-1 transition-all"
+                        className="px-2.5 py-1 rounded-md bg-[#08101c] hover:bg-indigo-950/60 text-indigo-200 border border-slate-700 hover:border-indigo-600/60 text-[11px] flex items-center gap-1 transition-colors disabled:opacity-50"
                       >
                         {isDispatching === item.id ? (
                           <RefreshCw className="w-3 h-3 animate-spin" />
                         ) : (
-                          <Send className="w-3 h-3 text-[#5059C9]" />
+                          <Send className="w-3 h-3 text-indigo-400" />
                         )}
                         <span>Push Teams</span>
                       </button>
@@ -650,9 +830,10 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
 
                     {canOperate && onDispatchToEmail && (
                       <button
+                        type="button"
                         onClick={() => onDispatchToEmail(item.id)}
                         disabled={isDispatchingEmail === item.id}
-                        className="px-2.5 py-1 rounded-lg bg-sky-950/40 hover:bg-sky-900/60 text-sky-300 border border-sky-500/30 text-[11px] flex items-center gap-1 transition-all"
+                        className="px-2.5 py-1 rounded-md bg-[#08101c] hover:bg-sky-950/50 text-sky-200 border border-slate-700 hover:border-sky-700/60 text-[11px] flex items-center gap-1 transition-colors disabled:opacity-50"
                       >
                         {isDispatchingEmail === item.id ? (
                           <RefreshCw className="w-3 h-3 animate-spin" />
@@ -664,11 +845,11 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                     )}
                   </div>
                 </div>
-              </div>
+              </article>
             );
-          })
-        )}
-      </div>
-    </div>
+          })}
+        </div>
+      )}
+    </section>
   );
 };

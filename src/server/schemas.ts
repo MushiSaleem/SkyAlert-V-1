@@ -111,13 +111,6 @@ export const TestEmailSchema = z
   })
   .strict();
 
-export const AuthBootstrapSchema = z
-  .object({
-    username: z.string().trim().min(2).max(64).optional(),
-    passcode: z.string().min(10, 'Passcode must be at least 10 characters').max(128),
-  })
-  .strict();
-
 export const AuthLoginSchema = z
   .object({
     username: z.string().trim().min(1).max(64).optional(),
@@ -132,3 +125,82 @@ export const AuthRoleCreateSchema = z
     passcode: z.string().min(10, 'Passcode must be at least 10 characters').max(128),
   })
   .strict();
+
+export const CreateDepartmentSchema = z
+  .object({
+    code: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9_-]{2,32}$/, 'Department code must be 2-32 alphanumeric, hyphen, or underscore characters'),
+    name: z.string().trim().min(2, 'Department name must be at least 2 characters').max(100),
+    description: z.string().trim().max(300).optional(),
+  })
+  .strict();
+
+export const UpdateDepartmentSchema = z
+  .object({
+    name: z.string().trim().min(2, 'Department name must be at least 2 characters').max(100).optional(),
+    description: z.string().trim().max(300).optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (data) => data.name !== undefined || data.description !== undefined || data.isActive !== undefined,
+    { message: 'At least one department field must be provided.' }
+  );
+
+export const CreateBroadcastSchema = z
+  .object({
+    linkedIncidentId: z.string().trim().min(1, 'Linked incident is required').max(120),
+    title: z.string().trim().min(3, 'Instruction title must be at least 3 characters').max(180),
+    message: z.string().trim().min(5, 'Instruction message must be at least 5 characters').max(4000),
+    priority: z.enum(['CRITICAL', 'HIGH', 'NORMAL']),
+    departmentIds: z
+      .array(z.number().int().positive())
+      .min(1, 'Select at least one target department')
+      .max(50),
+    publishImmediately: z.boolean().optional(),
+  })
+  .strict();
+
+export const UpdateBroadcastDraftSchema = z
+  .object({
+    title: z.string().trim().min(3, 'Instruction title must be at least 3 characters').max(180).optional(),
+    message: z.string().trim().min(5, 'Instruction message must be at least 5 characters').max(4000).optional(),
+    priority: z.enum(['CRITICAL', 'HIGH', 'NORMAL']).optional(),
+    departmentIds: z
+      .array(z.number().int().positive())
+      .min(1, 'Select at least one target department')
+      .max(50)
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      data.title !== undefined ||
+      data.message !== undefined ||
+      data.priority !== undefined ||
+      data.departmentIds !== undefined,
+    { message: 'At least one draft broadcast field must be provided.' }
+  );
+
+export const CancelBroadcastSchema = z
+  .object({
+    reason: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export const ViewBroadcastSchema = z
+  .object({
+    departmentId: z.number().int().positive(),
+  })
+  .strict();
+
+export const AcknowledgeBroadcastSchema = z
+  .object({
+    departmentId: z.number().int().positive(),
+    responseNote: z.string().trim().max(1000).optional(),
+    markCompleted: z.boolean().optional(),
+  })
+  .strict();
+

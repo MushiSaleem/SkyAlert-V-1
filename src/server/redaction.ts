@@ -3,7 +3,7 @@ import type {
   PublicSystemDaemonConfig,
   SecretFieldKey,
   SystemDaemonConfig,
-} from '../types/alert.js';
+} from '../types/alert.ts';
 
 export const SECRET_CONFIG_KEYS: SecretFieldKey[] = [
   'msTeamsWebhookUrl',

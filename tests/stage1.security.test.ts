@@ -240,7 +240,7 @@ describe('Stage 1 Express Control Plane Security & Regression Tests', () => {
     }
   });
 
-  it('supports one-time admin bootstrap when no env passcodes exist and blocks second bootstrap', async () => {
+  it('disables and removes admin bootstrap, exposes no bootstrap flag, and fails closed when no env passcodes exist', async () => {
     const created = createApp({
       adminPasscode: '',
       operatorPasscode: '',
@@ -255,30 +255,25 @@ describe('Stage 1 Express Control Plane Security & Regression Tests', () => {
 
     const status1 = await request(app).get('/api/auth/status');
     expect(status1.status).toBe(200);
-    expect(status1.body.bootstrapRequired).toBe(true);
+    expect(status1.body.authConfigured).toBe(false);
+    expect(status1.body.bootstrapRequired).toBeUndefined();
 
     const preLogin = await postWithCsrf(request(app), '/api/auth/login').send({
       username: 'admin',
       passcode: ADMIN_PASS,
     });
-    expect(preLogin.status).toBe(403);
+    expect(preLogin.status).toBe(503);
+    expect(preLogin.body.token).toBeUndefined();
 
     const boot = await postWithCsrf(request(app), '/api/auth/bootstrap').send({
       username: 'admin',
       passcode: ADMIN_PASS,
     });
-    expect(boot.status).toBe(200);
-    expect(boot.body.token).toBeTruthy();
-    expect(boot.body.user.role).toBe('ADMIN');
+    expect(boot.status).toBe(404);
+    expect(boot.body.token).toBeUndefined();
 
-    const status2 = await request(app).get('/api/auth/status');
-    expect(status2.body.bootstrapRequired).toBe(false);
-
-    const bootAgain = await postWithCsrf(request(app), '/api/auth/bootstrap').send({
-      username: 'admin',
-      passcode: 'Another-Strong-Pass-2026!',
-    });
-    expect(bootAgain.status).toBe(403);
+    // Unauthenticated API access remains strictly blocked
+    expect((await request(app).get('/api/system')).status).toBe(401);
   });
 
   it('enforces RBAC roles (VIEWER vs OPERATOR vs ADMIN), session revocation, and TTL expiration', async () => {
@@ -595,7 +590,7 @@ describe('Stage 1 Express Control Plane Security & Regression Tests', () => {
 
     // Malformed JSON error should return 400 with no stack trace
     const malformed = await request(app)
-      .post('/api/auth/bootstrap')
+      .post('/api/auth/login')
       .set('Host', SAME_ORIGIN_HOST)
       .set('Origin', SAME_ORIGIN)
       .set('X-Requested-With', 'SkyAlert-UI')
@@ -952,7 +947,7 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
     return created;
   }
 
-  it('enforces production startup requirements and disables public admin bootstrap in production mode', async () => {
+  it('enforces production startup requirements, blocks removed bootstrap in all modes, and logs in Admin via env passcode', async () => {
     expect(() =>
       createApp({
         nodeEnv: 'production',
@@ -1006,17 +1001,36 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
 
     const status = await request(prod.app).get('/api/auth/status');
     expect(status.status).toBe(200);
-    expect(status.body.bootstrapRequired).toBe(false);
+    expect(status.body.authConfigured).toBe(true);
+    expect(status.body.bootstrapRequired).toBeUndefined();
     expect(status.body.productionMode).toBe(true);
 
-    const boot = await request(prod.app)
+    const bootProd = await request(prod.app)
       .post('/api/auth/bootstrap')
       .set('Origin', 'https://skyalert.example.com')
       .set('X-Requested-With', 'SkyAlert-UI')
       .send({ username: 'admin', passcode: 'Attacker-Boot-2026!' });
-    expect(boot.status).toBe(403);
+    expect(bootProd.status).toBe(404);
+    expect(bootProd.body.token).toBeUndefined();
 
-    // Concurrent bootstrap race in non-production allows only ONE atomic winner
+    // Admin signs in directly using configured SKYALERT_ADMIN_PASSCODE
+    const badLogin = await request(prod.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://skyalert.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: 'Wrong-Passcode-2026!' });
+    expect(badLogin.status).toBe(401);
+
+    const adminLogin = await request(prod.app)
+      .post('/api/auth/login')
+      .set('Origin', 'https://skyalert.example.com')
+      .set('X-Requested-With', 'SkyAlert-UI')
+      .send({ username: 'admin', passcode: ADMIN_PASS });
+    expect(adminLogin.status).toBe(200);
+    expect(adminLogin.body.token).toBeTruthy();
+    expect(adminLogin.body.user.role).toBe('ADMIN');
+
+    // Non-production also rejects /api/auth/bootstrap and never creates ad-hoc admin passwords
     const dev = createApp({
       nodeEnv: 'development',
       adminPasscode: '',
@@ -1029,12 +1043,11 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
     });
     cleanupCallbacks.push(dev.stopTimers);
 
-    const [b1, b2] = await Promise.all([
-      postWithCsrf(request(dev.app), '/api/auth/bootstrap').send({ passcode: 'First-Admin-Pass-2026!' }),
-      postWithCsrf(request(dev.app), '/api/auth/bootstrap').send({ passcode: 'Second-Admin-Pass-2026!' }),
-    ]);
-    const statuses = [b1.status, b2.status].sort();
-    expect(statuses).toEqual([200, 403]);
+    const bootDev = await postWithCsrf(request(dev.app), '/api/auth/bootstrap').send({
+      passcode: 'First-Admin-Pass-2026!',
+    });
+    expect(bootDev.status).toBe(404);
+    expect(bootDev.body.token).toBeUndefined();
   });
 
   it('defaults trust proxy to false, enforces loopback-only HTTP exceptions with HTTPS APP_URL in non-production, blocks remote HTTP & spoofing, and enforces canonical APP_URL in production', async () => {

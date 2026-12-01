@@ -1,11 +1,24 @@
 import React, { useMemo, useState } from 'react';
-import { IngestedNewsItem } from '../types/alert';
-import { Flame, Globe2, Plane, CheckCircle2, AlertTriangle } from 'lucide-react';
+import type { AlertSeverity } from '../types/alert';
+import { Globe2, Plane, CheckCircle2, AlertTriangle } from 'lucide-react';
 
-interface DisruptionHeatMapProps {
-  newsItems: IngestedNewsItem[];
-  selectedItem: IngestedNewsItem | null;
-  onSelectItem: (item: IngestedNewsItem) => void;
+export interface HeatMapIncident {
+  id: string;
+  severity: AlertSeverity;
+  status?: 'ACTIVE' | 'RESOLVED';
+  isFilteredOut?: boolean;
+  isDuplicateDropped?: boolean;
+  autoResolved?: boolean;
+  impactedAirports: string[];
+  estimatedDelayedFlights: number;
+  estimatedCancelledFlights: number;
+}
+
+interface DisruptionHeatMapProps<T extends HeatMapIncident = HeatMapIncident> {
+  newsItems: T[];
+  selectedItem: T | null;
+  onSelectItem: (item: T) => void;
+  variant?: 'console' | 'wallboard';
 }
 
 type RegionKey =
@@ -209,19 +222,21 @@ const TRUNK_CORRIDORS: Array<[string, string]> = [
   ['MIA', 'GRU'],
 ];
 
-const SEVERITY_RANK: Record<IngestedNewsItem['severity'], number> = {
+const SEVERITY_RANK: Record<AlertSeverity, number> = {
   LOW: 1,
   MEDIUM: 2,
   HIGH: 3,
   CRITICAL: 4,
 };
 
-export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
+export function DisruptionHeatMap<T extends HeatMapIncident = HeatMapIncident>({
   newsItems,
   selectedItem,
   onSelectItem,
-}) => {
+  variant = 'console',
+}: DisruptionHeatMapProps<T>) {
   const [hoveredHub, setHoveredHub] = useState<string | null>(null);
+  const isWallboard = variant === 'wallboard';
 
   const hubCoordLookup = useMemo(
     () => new Map(GLOBAL_HUB_COORDS.map((h) => [h.code, h])),
@@ -258,11 +273,11 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
     const map = new Map<
       string,
       {
-        maxSeverity: IngestedNewsItem['severity'];
+        maxSeverity: AlertSeverity;
         alertCount: number;
         resolvedCount: number;
         totalDelayedFlights: number;
-        topItem: IngestedNewsItem | null;
+        topItem: T | null;
       }
     >();
 
@@ -270,7 +285,7 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
       for (const rawCode of item.impactedAirports || []) {
         const code = rawCode.toUpperCase();
         const prev = map.get(code) || {
-          maxSeverity: 'LOW' as IngestedNewsItem['severity'],
+          maxSeverity: 'LOW' as AlertSeverity,
           alertCount: 0,
           resolvedCount: 0,
           totalDelayedFlights: 0,
@@ -311,7 +326,7 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
   const regionalHeat = useMemo(() => {
     const summary: Record<
       RegionKey,
-      { activeCount: number; flightsImpacted: number; maxSeverity: IngestedNewsItem['severity'] }
+      { activeCount: number; flightsImpacted: number; maxSeverity: AlertSeverity }
     > = {
       NORTH_AMERICA: { activeCount: 0, flightsImpacted: 0, maxSeverity: 'LOW' },
       EUROPE_NAT: { activeCount: 0, flightsImpacted: 0, maxSeverity: 'LOW' },
@@ -346,49 +361,55 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
   return (
     <section
       aria-label="Global Disruption Heat Map"
-      className="rounded-3xl bg-white/[0.03] backdrop-blur-2xl border border-white/[0.08] shadow-[0_20px_50px_rgba(0,0,0,0.5)] p-5 md:p-6 space-y-5"
+      className="rounded-xl bg-[#0d1523] border border-slate-800 p-4 md:p-5 space-y-3.5"
     >
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 rounded-2xl bg-rose-500/15 border border-rose-500/30">
-            <Flame className="w-5 h-5 text-rose-400" />
-          </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+        <div className="flex items-center gap-2.5">
+          {!isWallboard && (
+            <div className="p-2 rounded-lg bg-[#111c2e] border border-slate-700/80">
+              <Globe2 className="w-4 h-4 text-sky-400" />
+            </div>
+          )}
           <div>
-            <div className="text-xs text-slate-400">Live Global Hub Telemetry</div>
-            <h2 className="text-base md:text-lg font-medium text-white tracking-tight">
-              Global Flight Disruption Heat Map
+            <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+              Live Global Hub Telemetry
+            </div>
+            <h2 className="text-base md:text-lg font-semibold text-white tracking-tight">
+              Global Disruption Heatmap
             </h2>
           </div>
         </div>
 
         {/* Heat Intensity Legend */}
-        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300 font-mono">
+        <div className="flex flex-wrap items-center gap-3.5 text-xs text-slate-300 font-mono">
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.9)]" />
-            <span className="text-red-300">Critical</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-red-500" />
+            <span className="text-red-200">Critical</span>
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-orange-500 shadow-[0_0_8px_rgba(249,115,22,0.8)]" />
-            <span className="text-orange-300">High</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
+            <span className="text-amber-200">High</span>
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(245,158,11,0.7)]" />
-            <span className="text-amber-300">Medium</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
+            <span className="text-sky-200">Medium</span>
           </span>
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-400" />
-            <span className="text-emerald-300">Normal / Clear</span>
+            <span className="text-emerald-200">Clear</span>
           </span>
         </div>
       </div>
 
-      {/* Interactive World SVG Heat Map - High-Contrast Aerospace Ocean & Continent Palette */}
-      <div className="relative rounded-2xl border border-sky-400/30 bg-[#0b1c38] overflow-hidden shadow-inner">
+      {/* Interactive World SVG Heat Map - Exact 1000:460 Aspect Ratio */}
+      <div className="relative rounded-lg border border-slate-800 bg-[#081326] overflow-hidden">
         <svg
           viewBox="0 0 1000 460"
           preserveAspectRatio="xMidYMid meet"
-          className="w-full h-[260px] sm:h-[340px] lg:h-[410px] block select-none"
+          className={`w-full aspect-[1000/460] block select-none ${
+            isWallboard ? 'max-h-[380px]' : 'max-h-[410px]'
+          }`}
           role="img"
           aria-label="Global aviation hub disruption heat map"
         >
@@ -572,10 +593,10 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
         </svg>
 
         {/* Live Inspector Strip */}
-        <div className="px-4 py-2.5 bg-[#061020] border-t border-sky-400/15 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="px-3.5 py-2 bg-[#070f1e] border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
           {inspectedHub ? (
-            <div className="flex flex-wrap items-center gap-2.5">
-              <Plane className="w-3.5 h-3.5 text-sky-400" />
+            <div className="flex flex-wrap items-center gap-2">
+              <Plane className="w-3.5 h-3.5 text-sky-400 shrink-0" />
               <span className="font-mono font-semibold text-white">
                 {inspectedHub.code}
               </span>
@@ -586,30 +607,32 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
                   <span
                     className={`font-semibold ${
                       inspectedState.maxSeverity === 'CRITICAL'
-                        ? 'text-red-400'
+                        ? 'text-red-300'
                         : inspectedState.maxSeverity === 'HIGH'
-                        ? 'text-orange-400'
-                        : 'text-amber-400'
+                        ? 'text-amber-300'
+                        : 'text-sky-300'
                     }`}
                   >
                     {inspectedState.maxSeverity} ({inspectedState.alertCount} active)
                   </span>
                   <span aria-hidden="true" className="text-slate-600">·</span>
                   <span className="font-mono text-slate-200 tabular-nums">
-                    ~{inspectedState.totalDelayedFlights.toLocaleString()} flights impacted
+                    {inspectedState.totalDelayedFlights === 0
+                      ? 'Impact volume not yet verified'
+                      : `${inspectedState.totalDelayedFlights.toLocaleString()} flights impacted`}
                   </span>
                 </>
               ) : (
-                <span className="text-emerald-400 flex items-center gap-1">
+                <span className="text-emerald-300 flex items-center gap-1">
                   <CheckCircle2 className="w-3.5 h-3.5" /> Normal Operations
                 </span>
               )}
             </div>
           ) : (
             <div className="flex items-center gap-2 text-slate-300">
-              <Globe2 className="w-3.5 h-3.5 text-sky-400" />
+              <Globe2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
               <span>
-                Hover or click any airport hub to inspect real-time operational heat status
+                Select or hover an airport hub to inspect live disruption status
               </span>
             </div>
           )}
@@ -622,7 +645,7 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
             {autoResolvedAlerts.length > 0 && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="text-emerald-400">
+                <span className="text-emerald-300">
                   {autoResolvedAlerts.length} auto-resolved
                 </span>
               </>
@@ -632,55 +655,57 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
       </div>
 
       {/* 6-Region Corridor Heat Matrix */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
         {REGION_META.map((reg) => {
           const data = regionalHeat[reg.key];
           const barPct =
             data.activeCount === 0
-              ? 6
+              ? 8
               : Math.min(100, Math.max(25, data.activeCount * 30 + (SEVERITY_RANK[data.maxSeverity] - 1) * 20));
           const colorClass =
             data.maxSeverity === 'CRITICAL'
               ? 'bg-red-500'
               : data.maxSeverity === 'HIGH'
-              ? 'bg-orange-500'
+              ? 'bg-amber-500'
               : data.maxSeverity === 'MEDIUM'
-              ? 'bg-amber-400'
-              : 'bg-emerald-400/60';
+              ? 'bg-sky-400'
+              : 'bg-emerald-500/50';
           const statusColor =
             data.activeCount === 0
-              ? 'text-emerald-400'
+              ? 'text-emerald-300'
               : data.maxSeverity === 'CRITICAL'
-              ? 'text-red-400'
+              ? 'text-red-300'
               : data.maxSeverity === 'HIGH'
-              ? 'text-orange-400'
-              : 'text-amber-400';
+              ? 'text-amber-300'
+              : 'text-sky-300';
 
           return (
             <div
               key={reg.key}
-              className="rounded-2xl border border-white/[0.08] bg-[#0b1322]/70 p-3 space-y-2"
+              className="rounded-lg border border-slate-800 bg-[#09101b] p-2.5 space-y-1.5"
             >
-              <div className="text-[11px] text-slate-300 truncate" title={reg.label}>
+              <div className="text-[11px] text-slate-300 truncate font-medium" title={reg.label}>
                 {reg.label}
               </div>
-              <div className="flex items-baseline justify-between gap-1">
-                <span className={`text-xs font-semibold ${statusColor}`}>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className={`text-[11px] font-mono font-semibold whitespace-nowrap ${statusColor}`}>
                   {data.activeCount === 0 ? 'NORMAL' : data.maxSeverity}
                 </span>
-                <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
                   {data.activeCount} {data.activeCount === 1 ? 'alert' : 'alerts'}
                 </span>
               </div>
-              <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+              <div className="h-1 rounded-full bg-slate-800 overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-500 ${colorClass}`}
                   style={{ width: `${barPct}%` }}
                 />
               </div>
-              <div className="font-mono text-[10px] text-slate-400 tabular-nums">
+              <div className="font-mono text-[10px] text-slate-400 tabular-nums truncate">
                 {data.flightsImpacted > 0
-                  ? `~${data.flightsImpacted.toLocaleString()} flights`
+                  ? `${data.flightsImpacted.toLocaleString()} flights`
+                  : data.activeCount > 0
+                  ? 'Pending verification'
                   : 'Clear flow'}
               </div>
             </div>
@@ -689,4 +714,4 @@ export const DisruptionHeatMap: React.FC<DisruptionHeatMapProps> = ({
       </div>
     </section>
   );
-};
+}

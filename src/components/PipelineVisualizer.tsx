@@ -23,12 +23,12 @@ export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({ stats, c
       : 0;
 
   return (
-    <div className="rounded-3xl bg-white/[0.03] backdrop-blur-2xl border border-white/[0.08] shadow-[0_20px_50px_rgba(0,0,0,0.5)] p-5 md:p-6 space-y-5">
+    <div className="rounded-xl bg-[#0d1523] border border-slate-800 p-5 md:p-6 space-y-5">
       {/* Header bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
         <div>
           <div className="text-xs text-slate-400">Architecture Pipeline</div>
-          <h2 className="text-base md:text-lg font-medium text-white tracking-tight">
+          <h2 className="text-base md:text-lg font-semibold text-white tracking-tight">
             Ingestion, Noise Interception & Company Broadcast Flow
           </h2>
         </div>
@@ -46,7 +46,7 @@ export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({ stats, c
       {/* 3 Process Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {/* Stage 1: Ingestion */}
-        <div className="rounded-2xl border border-white/[0.06] bg-black/20 p-4 space-y-3">
+        <div className="rounded-lg border border-slate-800 bg-[#09101b] p-4 space-y-3">
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span className="font-mono text-slate-300">Phase 01</span>
             <Rss className="w-4 h-4 text-slate-400" />
@@ -73,7 +73,7 @@ export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({ stats, c
         </div>
 
         {/* Stage 2: Noise Filtration & Deduplication */}
-        <div className="rounded-2xl border border-white/[0.06] bg-black/20 p-4 space-y-3">
+        <div className="rounded-lg border border-slate-800 bg-[#09101b] p-4 space-y-3">
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span className="font-mono text-amber-400">Phase 02</span>
             <Filter className="w-4 h-4 text-amber-400" />
@@ -106,7 +106,7 @@ export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({ stats, c
         </div>
 
         {/* Stage 3: Multi-Channel Protected Lines */}
-        <div className="rounded-2xl border border-white/[0.06] bg-black/20 p-4 space-y-3">
+        <div className="rounded-lg border border-slate-800 bg-[#09101b] p-4 space-y-3">
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span className="font-mono text-emerald-400">Phase 03</span>
             <Send className="w-4 h-4 text-emerald-400" />

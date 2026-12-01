@@ -1,23 +1,59 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   AuthSessionUser,
+  BroadcastAuditEntry,
+  BroadcastPriority,
   ConfigUpdatePayload,
+  DepartmentGroup,
   EmailDispatchReceipt,
   IngestedNewsItem,
+  InternalBroadcast,
   PublicSystemDaemonConfig,
   SystemDaemonStats,
+  WallboardPayload,
   WhatsAppDispatchReceipt,
 } from './types/alert';
 import { SystemHeader } from './components/SystemHeader';
 import { PipelineVisualizer } from './components/PipelineVisualizer';
 import { DisruptionHeatMap } from './components/DisruptionHeatMap';
 import { NewsStreamView } from './components/NewsStreamView';
+import { WallboardView } from './components/WallboardView';
+import { BroadcastManagementPanel } from './components/BroadcastManagementPanel';
+import { DepartmentResponsePanel } from './components/DepartmentResponsePanel';
 import { TeamsChannelConfigModal } from './components/TeamsChannelConfigModal';
 import { TeamsCardPreviewModal } from './components/TeamsCardPreviewModal';
 import { IngestNewsModal } from './components/IngestNewsModal';
 import { TeamsConnectionBanner } from './components/TeamsConnectionBanner';
 import { soundEngine } from './utils/audioAlert';
-import { ShieldCheck, Send, Lock, KeyRound, AlertTriangle, RefreshCw } from 'lucide-react';
+import {
+  computeWallboardOverview,
+  projectWallboardIncident,
+  sortManagementAttentionIncidents,
+} from './utils/wallboardUtils';
+import {
+  ShieldCheck,
+  ShieldAlert,
+  Send,
+  Lock,
+  KeyRound,
+  AlertTriangle,
+  RefreshCw,
+  Megaphone,
+  Inbox,
+  Activity,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Radio,
+  Sliders,
+} from 'lucide-react';
+
+type AppRoute = '/' | '/wallboard';
+
+function resolveAppRoute(pathname: string): AppRoute {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  return normalized === '/wallboard' ? '/wallboard' : '/';
+}
 
 const INITIAL_PUBLIC_CONFIG: PublicSystemDaemonConfig = {
   teamsEnabled: true,
@@ -69,18 +105,40 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
   const [authStatusLoading, setAuthStatusLoading] = useState(true);
-  const [bootstrapRequired, setBootstrapRequired] = useState(false);
+  const [authConfigured, setAuthConfigured] = useState(true);
 
-  // Login / Bootstrap form state
+  // Login form state
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPasscode, setLoginPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  const [routePath, setRoutePath] = useState<AppRoute>(() =>
+    typeof window !== 'undefined' ? resolveAppRoute(window.location.pathname) : '/'
+  );
 
   const [newsItems, setNewsItems] = useState<IngestedNewsItem[]>([]);
   const [config, setConfig] = useState<PublicSystemDaemonConfig>(INITIAL_PUBLIC_CONFIG);
   const [stats, setStats] = useState<SystemDaemonStats>(INITIAL_STATS);
+
+  // Read-only Wallboard state (/wallboard)
+  const [wallboardPayload, setWallboardPayload] = useState<WallboardPayload | null>(null);
+  const [wallboardLoading, setWallboardLoading] = useState(false);
+  const [wallboardError, setWallboardError] = useState<string | null>(null);
+  const [lastWallboardSyncAt, setLastWallboardSyncAt] = useState<string | null>(null);
+
+  // Stage 2C: Internal Broadcast Management & Department Response state (console only)
+  const [consoleTab, setConsoleTab] = useState<'DISRUPTIONS' | 'BROADCASTS' | 'DEPARTMENT_RESPONSE'>(
+    'DISRUPTIONS'
+  );
+  const [departments, setDepartments] = useState<DepartmentGroup[]>([]);
+  const [broadcasts, setBroadcasts] = useState<InternalBroadcast[]>([]);
+  const [broadcastLoading, setBroadcastLoading] = useState(false);
+  const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  const [preselectedBroadcastIncidentId, setPreselectedBroadcastIncidentId] = useState<string | null>(
+    null
+  );
+  const [showChannelDiagnostics, setShowChannelDiagnostics] = useState(false);
 
   const [selectedItem, setSelectedItem] = useState<IngestedNewsItem | null>(null);
   const [previewItem, setPreviewItem] = useState<IngestedNewsItem | null>(null);
@@ -126,7 +184,7 @@ export default function App() {
       const res = await fetch('/api/auth/status');
       if (res.ok) {
         const data = await res.json();
-        setBootstrapRequired(Boolean(data.bootstrapRequired));
+        setAuthConfigured(Boolean(data.authConfigured));
       }
     } catch {
       // Preserve auth gate on transient network failure
@@ -139,10 +197,46 @@ export default function App() {
     refreshAuthStatus();
   }, [refreshAuthStatus]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      setRoutePath(resolveAppRoute(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.title =
+      routePath === '/wallboard'
+        ? 'SkyAlert | BCD Global Operations Wallboard'
+        : 'SkyAlert | Disruption Management System';
+  }, [routePath]);
+
+  const navigateTo = useCallback((nextRoute: AppRoute) => {
+    if (typeof window !== 'undefined') {
+      if (resolveAppRoute(window.location.pathname) !== nextRoute) {
+        window.history.pushState(null, '', nextRoute);
+      }
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+    setRoutePath(nextRoute);
+  }, []);
+
   const clearSession = useCallback(() => {
     setAuthToken(null);
     setCurrentUser(null);
     setNewsItems([]);
+    setWallboardPayload(null);
+    setWallboardError(null);
+    setLastWallboardSyncAt(null);
+    setWallboardLoading(false);
+    setDepartments([]);
+    setBroadcasts([]);
+    setBroadcastError(null);
+    setBroadcastLoading(false);
+    setConsoleTab('DISRUPTIONS');
     setSelectedItem(null);
     setPreviewItem(null);
     setIsConfigModalOpen(false);
@@ -183,23 +277,13 @@ export default function App() {
     e.preventDefault();
     setAuthError(null);
 
-    if (bootstrapRequired) {
-      if (loginPasscode.length < 10) {
-        setAuthError('Administrator passcode must be at least 10 characters.');
-        return;
-      }
-      if (loginPasscode !== confirmPasscode) {
-        setAuthError('Passcodes do not match.');
-        return;
-      }
-    } else if (!loginPasscode) {
+    if (!loginPasscode) {
       setAuthError('Passcode is required.');
       return;
     }
 
     setAuthSubmitting(true);
     try {
-      const endpoint = bootstrapRequired ? '/api/auth/bootstrap' : '/api/auth/login';
       const payload: { username?: string; passcode: string } = {
         passcode: loginPasscode,
       };
@@ -207,7 +291,7 @@ export default function App() {
         payload.username = loginUsername.trim();
       }
 
-      const res = await fetch(endpoint, {
+      const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -224,9 +308,7 @@ export default function App() {
 
       setAuthToken(data.token);
       setCurrentUser(data.user);
-      setBootstrapRequired(false);
       setLoginPasscode('');
-      setConfirmPasscode('');
     } catch {
       setAuthError('Unable to reach authentication service.');
     } finally {
@@ -244,16 +326,107 @@ export default function App() {
     }
   };
 
+  const fetchWallboard = useCallback(
+    async (showLoadingIndicator = false) => {
+      if (!authToken) return;
+      if (showLoadingIndicator) {
+        setWallboardLoading(true);
+      }
+      try {
+        const res = await apiFetch('/api/wallboard');
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          setWallboardError(
+            (data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+              ? data.error
+              : null) || `Unable to load wallboard telemetry (HTTP ${res.status}).`
+          );
+          return;
+        }
+        if (data && typeof data === 'object') {
+          setWallboardPayload(data as WallboardPayload);
+          setWallboardError(null);
+          setLastWallboardSyncAt(new Date().toISOString());
+        }
+      } catch (err: unknown) {
+        setWallboardError(
+          err instanceof Error ? err.message : 'Unable to reach wallboard telemetry endpoint.'
+        );
+      } finally {
+        if (showLoadingIndicator) {
+          setWallboardLoading(false);
+        }
+      }
+    },
+    [authToken, apiFetch]
+  );
+
+  const fetchBroadcastData = useCallback(
+    async (showLoading = false) => {
+      if (!authToken) return;
+      if (showLoading) setBroadcastLoading(true);
+      try {
+        const includeInactive = currentUser?.role !== 'VIEWER';
+        const [deptRes, bcRes] = await Promise.all([
+          apiFetch(`/api/departments${includeInactive ? '?includeInactive=true' : ''}`),
+          apiFetch('/api/broadcasts'),
+        ]);
+        const deptData = await deptRes.json().catch(() => ({}));
+        const bcData = await bcRes.json().catch(() => ({}));
+        if (!deptRes.ok) {
+          setBroadcastError(deptData.error || `Failed to load departments (HTTP ${deptRes.status}).`);
+          return;
+        }
+        if (!bcRes.ok) {
+          setBroadcastError(bcData.error || `Failed to load broadcasts (HTTP ${bcRes.status}).`);
+          return;
+        }
+        if (Array.isArray(deptData.departments)) setDepartments(deptData.departments);
+        if (Array.isArray(bcData.broadcasts)) setBroadcasts(bcData.broadcasts);
+        setBroadcastError(null);
+      } catch (err: unknown) {
+        setBroadcastError(
+          err instanceof Error ? err.message : 'Unable to reach internal broadcast service.'
+        );
+      } finally {
+        if (showLoading) setBroadcastLoading(false);
+      }
+    },
+    [authToken, currentUser?.role, apiFetch]
+  );
+
   // Authenticated SSE stream via fetch + ReadableStream (native EventSource cannot carry Bearer headers)
   useEffect(() => {
     if (!authToken) return;
 
     const controller = new AbortController();
     let pollInterval: ReturnType<typeof setInterval> | null = null;
+    let wallboardRefreshInterval: ReturnType<typeof setInterval> | null = null;
     let unmounted = false;
 
     const handleSseEvent = (eventType: string, rawData: string) => {
       if (!rawData) return;
+
+      // On /wallboard, never hydrate console config/secrets into state; re-fetch projected /api/wallboard
+      if (routePath === '/wallboard') {
+        if (
+          eventType === 'NEW_ITEM' ||
+          eventType === 'ITEM_UPDATED' ||
+          eventType === 'ITEM_AUTO_REMOVED' ||
+          eventType === 'CONFIG_UPDATED' ||
+          eventType === 'RESET' ||
+          eventType === 'BROADCAST_UPDATED'
+        ) {
+          void fetchWallboard(false);
+        }
+        return;
+      }
+
+      if (eventType === 'BROADCAST_UPDATED') {
+        void fetchBroadcastData(false);
+        return;
+      }
+
       try {
         const data = JSON.parse(rawData);
         if (!data) return;
@@ -365,9 +538,17 @@ export default function App() {
       }
     };
 
+    const fetchConsoleData = () => {
+      void fetchSystemManually();
+      void fetchBroadcastData(false);
+    };
+
     const startFallbackPolling = () => {
       if (!pollInterval && !unmounted) {
-        pollInterval = setInterval(fetchSystemManually, 5000);
+        pollInterval = setInterval(
+          routePath === '/wallboard' ? () => void fetchWallboard(false) : fetchConsoleData,
+          routePath === '/wallboard' ? 10000 : 5000
+        );
       }
     };
 
@@ -431,14 +612,177 @@ export default function App() {
     };
 
     connectAuthenticatedSSE();
-    fetchSystemManually();
+    if (routePath === '/wallboard') {
+      void fetchWallboard(true);
+      wallboardRefreshInterval = setInterval(() => {
+        void fetchWallboard(false);
+      }, 15000);
+    } else {
+      fetchSystemManually();
+      void fetchBroadcastData(true);
+    }
 
     return () => {
       unmounted = true;
       controller.abort();
       if (pollInterval) clearInterval(pollInterval);
+      if (wallboardRefreshInterval) clearInterval(wallboardRefreshInterval);
     };
-  }, [authToken, apiFetch, clearSession, showToast]);
+  }, [authToken, routePath, apiFetch, clearSession, showToast, fetchWallboard, fetchBroadcastData]);
+
+  const handleCreateDepartment = async (payload: {
+    code: string;
+    name: string;
+    description?: string;
+  }) => {
+    const res = await apiFetch('/api/departments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to create department (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+  };
+
+  const handleUpdateDepartment = async (
+    id: number,
+    payload: { name?: string; description?: string; isActive?: boolean }
+  ) => {
+    const res = await apiFetch(`/api/departments/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to update department (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+  };
+
+  const handleCreateBroadcast = async (payload: {
+    linkedIncidentId: string;
+    title: string;
+    message: string;
+    priority: BroadcastPriority;
+    departmentIds: number[];
+    publishImmediately?: boolean;
+  }) => {
+    const res = await apiFetch('/api/broadcasts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to create broadcast (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+    showToast({
+      title: payload.publishImmediately ? 'Internal Instruction Published' : 'Broadcast Draft Saved',
+      headline: payload.title,
+      severity: payload.priority === 'CRITICAL' ? 'CRITICAL' : 'HIGH',
+      isNoise: false,
+    });
+  };
+
+  const handleUpdateDraftBroadcast = async (
+    id: string,
+    payload: {
+      title?: string;
+      message?: string;
+      priority?: BroadcastPriority;
+      departmentIds?: number[];
+    }
+  ) => {
+    const res = await apiFetch(`/api/broadcasts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to update draft broadcast (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+  };
+
+  const handlePublishBroadcast = async (id: string) => {
+    const res = await apiFetch(`/api/broadcasts/${encodeURIComponent(id)}/publish`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast({
+        title: 'Publish Rejected',
+        headline: data.error || `HTTP ${res.status}`,
+        severity: 'HIGH',
+        isNoise: false,
+      });
+      throw new Error(data.error || `Failed to publish broadcast (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+    showToast({
+      title: 'Broadcast Published to Departments',
+      headline: data.broadcast?.title || id,
+      severity: 'HIGH',
+      isNoise: false,
+    });
+  };
+
+  const handleCancelBroadcast = async (id: string, reason?: string) => {
+    const res = await apiFetch(`/api/broadcasts/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast({
+        title: 'Cancellation Rejected',
+        headline: data.error || `HTTP ${res.status}`,
+        severity: 'HIGH',
+        isNoise: false,
+      });
+      throw new Error(data.error || `Failed to cancel broadcast (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+  };
+
+  const handleMarkBroadcastViewed = async (broadcastId: string, departmentId: number) => {
+    const res = await apiFetch(`/api/broadcasts/${encodeURIComponent(broadcastId)}/view`, {
+      method: 'POST',
+      body: JSON.stringify({ departmentId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to mark viewed (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+  };
+
+  const handleAcknowledgeBroadcast = async (
+    broadcastId: string,
+    payload: { departmentId: number; responseNote?: string; markCompleted?: boolean }
+  ) => {
+    const res = await apiFetch(`/api/broadcasts/${encodeURIComponent(broadcastId)}/acknowledge`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to record acknowledgement (HTTP ${res.status}).`);
+    }
+    await fetchBroadcastData(false);
+  };
+
+  const handleFetchBroadcastAuditLogs = async (id: string): Promise<BroadcastAuditEntry[]> => {
+    const res = await apiFetch(`/api/broadcasts/${encodeURIComponent(id)}/audit`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to load audit history (HTTP ${res.status}).`);
+    }
+    return Array.isArray(data.auditLogs) ? data.auditLogs : [];
+  };
 
   // Actions
   const handleSaveConfig = async (patch: ConfigUpdatePayload) => {
@@ -850,26 +1194,64 @@ export default function App() {
     }
   };
 
+  const operationalIncidents = useMemo(
+    () =>
+      newsItems
+        .filter((item) => !item.isFilteredOut && !item.isDuplicateDropped)
+        .map(projectWallboardIncident),
+    [newsItems]
+  );
+
+  const operationalOverview = useMemo(
+    () => computeWallboardOverview(operationalIncidents),
+    [operationalIncidents]
+  );
+
+  const managementAttention = useMemo(
+    () => sortManagementAttentionIncidents(operationalIncidents).slice(0, 4),
+    [operationalIncidents]
+  );
+
+  const publishedBroadcasts = useMemo(
+    () => broadcasts.filter((b) => b.status === 'PUBLISHED'),
+    [broadcasts]
+  );
+
+  const pendingDeptAckCount = useMemo(
+    () => publishedBroadcasts.reduce((acc, b) => acc + b.summary.outstandingCount, 0),
+    [publishedBroadcasts]
+  );
+
+  const latestFeedTimestamp = useMemo(() => {
+    const raw = stats.lastIngestedTimestamp || newsItems[0]?.ingestedAt || null;
+    if (!raw) return 'Awaiting scan';
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return 'Awaiting scan';
+    return d.toISOString().slice(11, 19) + ' UTC';
+  }, [stats.lastIngestedTimestamp, newsItems]);
+
   // Render Fail-Closed Authentication Gate when no active session exists
   if (!authToken || !currentUser) {
     return (
-      <div className="min-h-screen bg-[#07080d] bg-[radial-gradient(ellipse_80%_80%_at_50%_-20%,rgba(120,119,198,0.16),rgba(255,255,255,0))] text-slate-100 flex flex-col justify-between p-4 sm:p-6">
-        <div className="max-w-md w-full mx-auto my-auto rounded-2xl border border-white/[0.1] bg-black/50 backdrop-blur-2xl p-6 sm:p-8 shadow-2xl space-y-6">
+      <div className="min-h-screen bg-[#070d17] text-slate-100 flex flex-col justify-between p-4 sm:p-6">
+        <div className="max-w-md w-full mx-auto my-auto rounded-xl border border-slate-800 bg-[#0d1523] p-6 sm:p-8 shadow-2xl space-y-6">
           <div className="space-y-2 text-center">
-            <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 mx-auto">
-              <Lock className="w-6 h-6 text-indigo-300" />
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-sky-950/60 border border-sky-700/60 mx-auto">
+              <Lock className="w-5 h-5 text-sky-300" />
             </div>
-            <h1 className="text-xl font-semibold text-white tracking-tight">
+            <h1 className="text-xl font-bold text-white tracking-tight">
               SkyAlert
             </h1>
-            <p className="text-xs font-medium text-indigo-300">
-              Disruption Management System
+            <p className="text-xs font-medium text-sky-300">
+              {routePath === '/wallboard'
+                ? 'BCD Global Operations Wallboard'
+                : 'Disruption Management System'}
             </p>
             <p className="text-xs text-slate-400">
               {authStatusLoading
                 ? 'Checking Disruption Management System security posture...'
-                : bootstrapRequired
-                ? 'Global Disruption Intelligence & Management Platform · Initial Administrator Setup'
+                : routePath === '/wallboard'
+                ? 'Read-only operations wallboard · Viewer or operator sign-in required.'
                 : 'Global Disruption Intelligence & Management Platform · Authenticated session required.'}
             </p>
           </div>
@@ -881,57 +1263,43 @@ export default function App() {
             </div>
           ) : (
             <form onSubmit={handleAuthSubmit} className="space-y-4">
-              {bootstrapRequired && (
-                <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-200 flex items-start gap-2">
+              {!authConfigured && (
+                <div className="p-3 rounded-lg bg-amber-950/35 border border-amber-700/60 text-xs text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   <span>
-                    One-time setup: create the Administrator passcode (minimum 10 characters). Session credentials stay in memory only.
+                    Server authentication credentials are not currently configured. Contact your administrator before signing in.
                   </span>
                 </div>
               )}
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">
-                  Username {bootstrapRequired ? '(Administrator)' : '(Optional unless using provisioned role)'}
+                <label className="block text-xs text-slate-400 mb-1">
+                  Username (Optional unless using provisioned role)
                 </label>
                 <input
                   type="text"
                   autoComplete="username"
-                  placeholder={bootstrapRequired ? 'admin' : 'admin / operator / viewer'}
+                  placeholder="admin / operator / viewer"
                   value={loginUsername}
                   onChange={(e) => setLoginUsername(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/[0.12] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-400"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#09101b] border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Passcode</label>
+                <label className="block text-xs text-slate-400 mb-1">Passcode</label>
                 <input
                   type="password"
-                  autoComplete={bootstrapRequired ? 'new-password' : 'current-password'}
-                  placeholder={bootstrapRequired ? 'Minimum 10 characters' : 'Enter role passcode'}
+                  autoComplete="current-password"
+                  placeholder="Enter role passcode"
                   value={loginPasscode}
                   onChange={(e) => setLoginPasscode(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/[0.12] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-400"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#09101b] border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
                 />
               </div>
 
-              {bootstrapRequired && (
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Confirm Administrator Passcode</label>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    placeholder="Re-enter passcode"
-                    value={confirmPasscode}
-                    onChange={(e) => setConfirmPasscode(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/50 border border-white/[0.12] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-400"
-                  />
-                </div>
-              )}
-
               {authError && (
-                <div className="p-3 rounded-xl bg-red-950/40 border border-red-500/40 text-xs text-red-200">
+                <div className="p-3 rounded-lg bg-red-950/40 border border-red-700/60 text-xs text-red-200">
                   {authError}
                 </div>
               )}
@@ -939,16 +1307,14 @@ export default function App() {
               <button
                 type="submit"
                 disabled={authSubmitting}
-                className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors"
+                className="w-full py-2.5 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors"
               >
                 {authSubmitting ? (
                   <RefreshCw className="w-4 h-4 animate-spin" />
                 ) : (
                   <KeyRound className="w-4 h-4" />
                 )}
-                <span>
-                  {bootstrapRequired ? 'Initialize Administrator & Sign In' : 'Sign In to SkyAlert'}
-                </span>
+                <span>Sign In to SkyAlert</span>
               </button>
             </form>
           )}
@@ -961,8 +1327,23 @@ export default function App() {
     );
   }
 
+  if (routePath === '/wallboard') {
+    return (
+      <WallboardView
+        payload={wallboardPayload}
+        loading={wallboardLoading}
+        error={wallboardError}
+        lastClientSyncAt={lastWallboardSyncAt}
+        canAccessConsole={currentUser.role === 'ADMIN' || currentUser.role === 'OPERATOR'}
+        onRefresh={() => void fetchWallboard(true)}
+        onNavigateToConsole={() => navigateTo('/')}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-[#07080d] bg-[radial-gradient(ellipse_80%_80%_at_50%_-20%,rgba(120,119,198,0.14),rgba(255,255,255,0))] text-slate-100 flex flex-col font-sans selection:bg-white/20 selection:text-white">
+    <div className="min-h-screen bg-[#070d17] text-slate-100 flex flex-col font-sans overflow-x-hidden selection:bg-sky-500/30 selection:text-white">
       {/* System Daemon Header */}
       <SystemHeader
         config={config}
@@ -978,25 +1359,26 @@ export default function App() {
         onOpenIngestModal={() => setIsIngestModalOpen(true)}
         onResetSystem={handleResetSystem}
         onLogout={handleLogout}
+        onOpenWallboard={() => navigateTo('/wallboard')}
       />
 
       {/* Real-Time Toast Notification */}
       {activeToast && (
         <div className="fixed top-16 right-4 z-50 max-w-md animate-in slide-in-from-top-4 fade-in duration-300">
           <div
-            className={`rounded-2xl border p-4 shadow-2xl backdrop-blur-2xl text-xs flex items-start gap-3 ${
+            className={`rounded-xl border p-4 shadow-2xl text-xs flex items-start gap-3 ${
               activeToast.isNoise
-                ? 'bg-slate-900/90 border-white/[0.1] text-slate-300'
+                ? 'bg-[#0e1726] border-slate-700 text-slate-200'
                 : activeToast.severity === 'CRITICAL'
-                ? 'bg-red-950/90 border-red-500/50 text-white'
-                : 'bg-indigo-950/90 border-[#5059C9]/50 text-white'
+                ? 'bg-red-950/95 border-red-600/70 text-white'
+                : 'bg-[#101c31] border-sky-600/60 text-white'
             }`}
           >
-            <div className="p-2 rounded-xl bg-black/40">
+            <div className="p-2 rounded-lg bg-[#09101b] border border-slate-800">
               {activeToast.isNoise ? (
                 <ShieldCheck className="w-4 h-4 text-sky-400" />
               ) : (
-                <Send className="w-4 h-4 text-emerald-400 animate-pulse" />
+                <Send className="w-4 h-4 text-emerald-400" />
               )}
             </div>
             <div className="flex-1">
@@ -1013,47 +1395,501 @@ export default function App() {
       )}
 
       {/* System Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
-        {/* Company Data-Protected Communication Lines Hub */}
-        <TeamsConnectionBanner
-          config={config}
-          userRole={currentUser.role}
-          latestItem={selectedItem || newsItems[0] || null}
-          onSaveConfig={handleSaveConfig}
-          onTestWelcomeMessage={handleTestWelcomeMessage}
-          onTestWhatsApp={handleTestWhatsApp}
-          onTestEmail={handleTestEmail}
-        />
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 lg:px-8 py-5 space-y-5">
+        {/* Console Workspace Switcher (Operations Overview / Internal Broadcasts / Department Response) */}
+        <nav
+          aria-label="SkyAlert Console Views"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3.5"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConsoleTab('DISRUPTIONS')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-2 border transition-colors ${
+                consoleTab === 'DISRUPTIONS'
+                  ? 'bg-slate-100 text-slate-950 border-slate-100 font-semibold'
+                  : 'bg-[#0d1523] hover:bg-[#131e31] text-slate-300 border-slate-800'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Operations Overview</span>
+            </button>
 
-        {/* 3-Stage Pipeline Diagram with Deduplication Tracking */}
-        <PipelineVisualizer stats={stats} config={config} />
+            <button
+              type="button"
+              onClick={() => setConsoleTab('BROADCASTS')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-2 border transition-colors ${
+                consoleTab === 'BROADCASTS'
+                  ? 'bg-slate-100 text-slate-950 border-slate-100 font-semibold'
+                  : 'bg-[#0d1523] hover:bg-[#131e31] text-slate-300 border-slate-800'
+              }`}
+            >
+              <Megaphone className="w-3.5 h-3.5" />
+              <span>Broadcast Management</span>
+              <span
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] tabular-nums ${
+                  consoleTab === 'BROADCASTS' ? 'bg-slate-900 text-white' : 'bg-slate-800 text-slate-200'
+                }`}
+              >
+                {publishedBroadcasts.length}
+              </span>
+            </button>
 
-        {/* Interactive Global Flight Disruption Heat Map */}
-        <DisruptionHeatMap
-          newsItems={newsItems}
-          selectedItem={selectedItem}
-          onSelectItem={(item) => setSelectedItem(item)}
-        />
+            <button
+              type="button"
+              onClick={() => setConsoleTab('DEPARTMENT_RESPONSE')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-2 border transition-colors ${
+                consoleTab === 'DEPARTMENT_RESPONSE'
+                  ? 'bg-slate-100 text-slate-950 border-slate-100 font-semibold'
+                  : 'bg-[#0d1523] hover:bg-[#131e31] text-slate-300 border-slate-800'
+              }`}
+            >
+              <Inbox className="w-3.5 h-3.5" />
+              <span>Department Response</span>
+              <span
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] tabular-nums ${
+                  consoleTab === 'DEPARTMENT_RESPONSE'
+                    ? 'bg-slate-900 text-white'
+                    : pendingDeptAckCount > 0
+                    ? 'bg-amber-950 text-amber-200 border border-amber-700/60'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                {pendingDeptAckCount}
+              </span>
+            </button>
+          </div>
 
-        {/* Real-time Ingestion & Multi-Channel Outbox Stream */}
-        <NewsStreamView
-          newsItems={newsItems}
-          config={config}
-          userRole={currentUser.role}
-          selectedItem={selectedItem}
-          onSelectItem={(item) => setSelectedItem(item)}
-          onOpenTeamsPreview={(item) => setPreviewItem(item)}
-          onDispatchToTeams={handleDispatchToTeams}
-          onDispatchToWhatsApp={handleDispatchToWhatsApp}
-          onDispatchToEmail={handleDispatchToEmail}
-          onResolveItem={handleResolveItem}
-          isDispatching={isDispatching}
-          isDispatchingWhatsApp={isDispatchingWhatsApp}
-          isDispatchingEmail={isDispatchingEmail}
-        />
+          <div className="hidden md:flex items-center gap-2 text-xs font-mono tabular-nums text-slate-400">
+            <Radio className={`w-3.5 h-3.5 ${config.systemArmed ? 'text-emerald-400' : 'text-amber-400'}`} />
+            <span>Last feed check: {latestFeedTimestamp}</span>
+          </div>
+        </nav>
+
+        {consoleTab === 'BROADCASTS' ? (
+          <BroadcastManagementPanel
+            userRole={currentUser.role}
+            incidents={newsItems}
+            departments={departments}
+            broadcasts={broadcasts}
+            loading={broadcastLoading}
+            error={broadcastError}
+            preselectedIncidentId={preselectedBroadcastIncidentId}
+            onCreateDepartment={handleCreateDepartment}
+            onUpdateDepartment={handleUpdateDepartment}
+            onCreateBroadcast={handleCreateBroadcast}
+            onUpdateDraftBroadcast={handleUpdateDraftBroadcast}
+            onPublishBroadcast={handlePublishBroadcast}
+            onCancelBroadcast={handleCancelBroadcast}
+            onFetchAuditLogs={handleFetchBroadcastAuditLogs}
+          />
+        ) : consoleTab === 'DEPARTMENT_RESPONSE' ? (
+          <DepartmentResponsePanel
+            userRole={currentUser.role}
+            departments={departments}
+            broadcasts={broadcasts}
+            incidents={newsItems}
+            onMarkViewed={handleMarkBroadcastViewed}
+            onAcknowledge={handleAcknowledgeBroadcast}
+          />
+        ) : (
+          <>
+            {/* 1. Global Operational Situation & System Health Bar */}
+            <section
+              aria-label="Global Operational Situation"
+              className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 rounded-xl border border-slate-800 bg-[#0d1523] divide-y lg:divide-y-0 sm:divide-x divide-slate-800"
+            >
+              <div className="p-3.5 sm:p-4">
+                <div className="text-xs font-medium text-slate-400">Critical Incidents</div>
+                <div
+                  className={`mt-1 text-2xl sm:text-3xl font-bold font-mono tabular-nums ${
+                    operationalOverview.criticalCount > 0 ? 'text-red-400' : 'text-white'
+                  }`}
+                >
+                  {operationalOverview.criticalCount}
+                </div>
+                <div className="mt-1 text-xs text-slate-400">
+                  {operationalOverview.criticalCount > 0 ? 'Immediate escalation' : 'None active'}
+                </div>
+              </div>
+
+              <div className="p-3.5 sm:p-4">
+                <div className="text-xs font-medium text-slate-400">High Incidents</div>
+                <div
+                  className={`mt-1 text-2xl sm:text-3xl font-bold font-mono tabular-nums ${
+                    operationalOverview.highCount > 0 ? 'text-amber-300' : 'text-white'
+                  }`}
+                >
+                  {operationalOverview.highCount}
+                </div>
+                <div className="mt-1 text-xs text-slate-400">
+                  {operationalOverview.highCount > 0 ? 'Monitor closely' : 'None active'}
+                </div>
+              </div>
+
+              <div className="p-3.5 sm:p-4">
+                <div className="text-xs font-medium text-slate-400">Active Disruptions</div>
+                <div className="mt-1 text-2xl sm:text-3xl font-bold font-mono tabular-nums text-white">
+                  {operationalOverview.activeCount}
+                </div>
+                <div className="mt-1 text-xs font-mono tabular-nums text-emerald-300">
+                  {operationalOverview.resolvedCount} resolved
+                </div>
+              </div>
+
+              <div className="p-3.5 sm:p-4">
+                <div className="text-xs font-medium text-slate-400">Verified Scope</div>
+                {operationalOverview.affectedAirportCodes.length > 0 ? (
+                  <>
+                    <div className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-white">
+                      {operationalOverview.affectedAirportCodes.length} airports
+                    </div>
+                    <div
+                      className="mt-1 text-xs text-slate-300 truncate"
+                      title={
+                        operationalOverview.affectedAirlines.length > 0
+                          ? operationalOverview.affectedAirlines.join(', ')
+                          : 'Affected airlines not yet verified'
+                      }
+                    >
+                      {operationalOverview.affectedAirlines.length > 0
+                        ? `${operationalOverview.affectedAirlines.length} carrier(s): ${operationalOverview.affectedAirlines.slice(0, 2).join(', ')}`
+                        : `${operationalOverview.affectedAirportCodes.slice(0, 4).join(', ')}`}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="mt-1.5 text-sm font-semibold text-amber-200/90">
+                      {operationalOverview.activeCount > 0 ? 'Not yet verified' : 'None active'}
+                    </div>
+                    <div className="mt-1 text-xs text-slate-500">
+                      {operationalOverview.activeCount > 0 ? 'Hub scope pending' : 'All hubs nominal'}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setConsoleTab(pendingDeptAckCount > 0 ? 'DEPARTMENT_RESPONSE' : 'BROADCASTS')
+                }
+                className="p-3.5 sm:p-4 text-left hover:bg-[#111b2d] transition-colors"
+              >
+                <div className="text-xs font-medium text-slate-400">Internal Broadcasts</div>
+                <div className="mt-1 text-2xl sm:text-3xl font-bold font-mono tabular-nums text-sky-300">
+                  {publishedBroadcasts.length}
+                </div>
+                <div
+                  className={`mt-1 text-xs font-mono tabular-nums ${
+                    pendingDeptAckCount > 0 ? 'text-amber-300' : 'text-slate-400'
+                  }`}
+                >
+                  {publishedBroadcasts.length > 0
+                    ? `${pendingDeptAckCount} pending dept ack`
+                    : 'No active broadcasts'}
+                </div>
+              </button>
+
+              <div className="p-3.5 sm:p-4">
+                <div className="text-xs font-medium text-slate-400">System Health</div>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <span
+                    className={`px-2 py-0.5 rounded border text-xs font-mono font-semibold ${
+                      config.systemArmed
+                        ? 'border-emerald-700/70 bg-emerald-950/50 text-emerald-200'
+                        : 'border-amber-700/70 bg-amber-950/50 text-amber-200'
+                    }`}
+                  >
+                    {config.systemArmed ? 'LIVE' : 'PAUSED'}
+                  </span>
+                  <span className="text-xs font-mono tabular-nums text-slate-300">
+                    {config.pollingIntervalSeconds}s
+                  </span>
+                </div>
+                <div className="mt-1.5 text-xs font-mono tabular-nums text-slate-400 truncate">
+                  {latestFeedTimestamp}
+                </div>
+              </div>
+            </section>
+
+            {/* 2. Global Heatmap + Management Attention & Internal Coordination */}
+            <section
+              aria-label="Global Operational Picture"
+              className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch"
+            >
+              <div className="lg:col-span-7 flex flex-col">
+                <DisruptionHeatMap
+                  newsItems={newsItems}
+                  selectedItem={selectedItem}
+                  onSelectItem={(item) => setSelectedItem(item)}
+                  variant="console"
+                />
+              </div>
+
+              <div className="lg:col-span-5 flex flex-col gap-4">
+                {/* Management Attention */}
+                <aside
+                  aria-label="Management Attention"
+                  className="rounded-xl border border-slate-800 bg-[#0d1523] p-4 flex-1 flex flex-col justify-between space-y-3"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                      <div>
+                        <h2 className="text-sm sm:text-base font-semibold text-white flex items-center gap-2">
+                          <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" />
+                          <span>Management Attention</span>
+                        </h2>
+                        <p className="text-xs text-slate-400">
+                          Top active disruptions sorted by severity &amp; verification
+                        </p>
+                      </div>
+                      <span className="text-xs font-mono tabular-nums text-slate-300">
+                        {operationalOverview.activeCount} active
+                      </span>
+                    </div>
+
+                    {managementAttention.length === 0 ? (
+                      <div className="rounded-lg border border-emerald-900/60 bg-emerald-950/20 p-5 text-center space-y-1.5">
+                        <CheckCircle2 className="w-6 h-6 text-emerald-400 mx-auto" />
+                        <div className="text-sm font-semibold text-emerald-200">
+                          Operations Stable
+                        </div>
+                        <p className="text-xs text-slate-300">
+                          No active Critical, High, or Medium disruptions require management action.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {managementAttention.map((inc, idx) => {
+                          const isSelected = selectedItem?.id === inc.id;
+                          const airportCode =
+                            inc.affectedAirports[0]?.code || inc.impactedFIRs[0] || 'Global';
+                          const leftBorder =
+                            inc.severity === 'CRITICAL'
+                              ? 'border-l-4 border-l-red-500'
+                              : inc.severity === 'HIGH'
+                              ? 'border-l-4 border-l-amber-500'
+                              : 'border-l-4 border-l-sky-500';
+
+                          return (
+                            <button
+                              key={inc.id}
+                              type="button"
+                              onClick={() => {
+                                const match = newsItems.find((n) => n.id === inc.id);
+                                if (match) setSelectedItem(match);
+                              }}
+                              className={`w-full text-left rounded-lg border ${leftBorder} p-3 transition-colors space-y-1 ${
+                                isSelected
+                                  ? 'border-sky-500/70 bg-[#131e31]'
+                                  : 'border-slate-800 bg-[#0a111d] hover:bg-[#111b2d]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 text-xs font-mono">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-slate-500">0{idx + 1}</span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border font-bold ${
+                                      inc.severity === 'CRITICAL'
+                                        ? 'border-red-600/80 bg-red-950/60 text-red-100'
+                                        : inc.severity === 'HIGH'
+                                        ? 'border-amber-600/80 bg-amber-950/55 text-amber-100'
+                                        : 'border-sky-600/70 bg-sky-950/45 text-sky-200'
+                                    }`}
+                                  >
+                                    {inc.severity}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border ${
+                                      inc.verificationState === 'CONFIRMED'
+                                        ? 'border-emerald-600/60 bg-emerald-950/45 text-emerald-200'
+                                        : 'border-dashed border-amber-500/70 bg-amber-950/35 text-amber-200'
+                                    }`}
+                                  >
+                                    {inc.verificationState === 'UNDER_VERIFICATION'
+                                      ? 'UNDER VERIFICATION'
+                                      : inc.verificationState}
+                                  </span>
+                                </div>
+                                <span className="text-sky-300 font-bold">{airportCode}</span>
+                              </div>
+                              <div className="text-xs sm:text-sm font-semibold text-white leading-snug line-clamp-1">
+                                {inc.headline}
+                              </div>
+                              <div className="text-xs text-slate-400 truncate">
+                                {inc.delayCancellationSummary}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </aside>
+
+                {/* Active Internal Broadcasts & Department Acknowledgement Status */}
+                <section
+                  aria-label="Active Internal Broadcasts Status"
+                  className="rounded-xl border border-slate-800 bg-[#0d1523] p-4 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <Megaphone className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span>Internal Coordination Status</span>
+                    </h2>
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setConsoleTab('BROADCASTS')}
+                        className="text-sky-300 hover:text-sky-200 font-medium"
+                      >
+                        Manage
+                      </button>
+                      <span className="text-slate-700" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => setConsoleTab('DEPARTMENT_RESPONSE')}
+                        className="text-amber-300 hover:text-amber-200 font-medium"
+                      >
+                        Inbox ({pendingDeptAckCount})
+                      </button>
+                    </div>
+                  </div>
+
+                  {publishedBroadcasts.length === 0 ? (
+                    <div className="text-xs text-slate-400 py-1.5 flex items-center justify-between gap-2">
+                      <span>No active published internal instructions.</span>
+                      {(currentUser.role === 'ADMIN' || currentUser.role === 'OPERATOR') && (
+                        <button
+                          type="button"
+                          onClick={() => setConsoleTab('BROADCASTS')}
+                          className="px-2.5 py-1 rounded-md border border-slate-700 bg-[#111b2d] hover:bg-[#17253d] text-sky-200 font-medium whitespace-nowrap"
+                        >
+                          Issue Instruction
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {publishedBroadcasts.slice(0, 3).map((bc) => {
+                        const pct =
+                          bc.summary.totalRecipients > 0
+                            ? Math.round(
+                                (bc.summary.acknowledgedCount / bc.summary.totalRecipients) * 100
+                              )
+                            : 0;
+                        return (
+                          <div
+                            key={bc.id}
+                            className="rounded-lg border border-slate-800 bg-[#0a111d] p-2.5 space-y-1.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-white truncate">{bc.title}</span>
+                              <span className="font-mono tabular-nums text-slate-300 shrink-0">
+                                {bc.summary.acknowledgedCount}/{bc.summary.totalRecipients} ack
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full bg-emerald-500 transition-all"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <div className="text-[11px] font-mono truncate">
+                              {bc.summary.outstandingCount > 0 ? (
+                                <span className="text-amber-300">
+                                  Outstanding: {bc.summary.outstandingDepartments.join(', ')}
+                                </span>
+                              ) : (
+                                <span className="text-emerald-300">All target departments acknowledged</span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              </div>
+            </section>
+
+            {/* 3. Primary Active Disruption Incident Cards */}
+            <NewsStreamView
+              newsItems={newsItems}
+              config={config}
+              userRole={currentUser.role}
+              selectedItem={selectedItem}
+              broadcasts={broadcasts}
+              onSelectItem={(item) => setSelectedItem(item)}
+              onOpenTeamsPreview={(item) => setPreviewItem(item)}
+              onDispatchToTeams={handleDispatchToTeams}
+              onDispatchToWhatsApp={handleDispatchToWhatsApp}
+              onDispatchToEmail={handleDispatchToEmail}
+              onResolveItem={handleResolveItem}
+              onIssueBroadcast={(item) => {
+                setPreselectedBroadcastIncidentId(item.id);
+                setConsoleTab('BROADCASTS');
+              }}
+              onViewBroadcasts={() => setConsoleTab('BROADCASTS')}
+              isDispatching={isDispatching}
+              isDispatchingWhatsApp={isDispatchingWhatsApp}
+              isDispatchingEmail={isDispatchingEmail}
+            />
+
+            {/* 4. Secondary Collapsible Technical Diagnostics & External Delivery Channels */}
+            <section
+              aria-label="External Delivery Channels and Pipeline Diagnostics"
+              className="rounded-xl border border-slate-800 bg-[#0d1523]"
+            >
+              <button
+                type="button"
+                onClick={() => setShowChannelDiagnostics((prev) => !prev)}
+                className="w-full px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-[#111b2d] transition-colors rounded-xl"
+              >
+                <div className="flex flex-wrap items-center gap-2.5 text-xs sm:text-sm">
+                  <Sliders className="w-4 h-4 text-slate-400 shrink-0" />
+                  <span className="font-semibold text-white">
+                    External Delivery Channels &amp; Pipeline Diagnostics
+                  </span>
+                  <span className="text-slate-500 hidden sm:inline" aria-hidden="true">·</span>
+                  <span className="text-xs font-mono text-slate-400">
+                    WhatsApp {config.secrets.whatsAppPhone.configured ? 'Configured' : 'Not Configured'} · MS Teams{' '}
+                    {config.secrets.msTeamsWebhookUrl.configured ? 'Connected' : 'Not Configured'} ·{' '}
+                    {stats.droppedNoiseCount} noise filtered
+                  </span>
+                </div>
+                <span className="text-xs font-medium text-sky-300 flex items-center gap-1 shrink-0">
+                  <span>{showChannelDiagnostics ? 'Hide Settings & Pipeline' : 'Configure Channels & Pipeline'}</span>
+                  {showChannelDiagnostics ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </span>
+              </button>
+
+              {showChannelDiagnostics && (
+                <div className="p-4 sm:p-5 pt-2 border-t border-slate-800 space-y-5">
+                  <TeamsConnectionBanner
+                    config={config}
+                    userRole={currentUser.role}
+                    latestItem={selectedItem || newsItems[0] || null}
+                    onSaveConfig={handleSaveConfig}
+                    onTestWelcomeMessage={handleTestWelcomeMessage}
+                    onTestWhatsApp={handleTestWhatsApp}
+                    onTestEmail={handleTestEmail}
+                  />
+
+                  <PipelineVisualizer stats={stats} config={config} />
+                </div>
+              )}
+            </section>
+          </>
+        )}
       </main>
 
-      <footer className="border-t border-white/[0.06] py-5 px-4 text-center text-xs text-slate-500">
+      <footer className="border-t border-slate-800 py-5 px-4 text-center text-xs text-slate-500">
         SkyAlert | Disruption Management System · Global Disruption Intelligence &amp; Management Platform · Mushtaq Saleem - BCD All Rights Reserved
       </footer>
 

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import type { UserRole } from '../types/alert.js';
+import type { UserRole } from '../types/alert.ts';
 
 export interface AuthenticatedUser {
   jti: string;
@@ -192,7 +192,6 @@ export class SkyAlertAuthManager {
   private readonly sessionTtlMs: number;
   private readonly isProduction: boolean;
   private readonly trustedOrigins: Set<string>;
-  private adminConfiguredFromEnv = false;
 
   constructor(options?: {
     nodeEnv?: string;
@@ -248,7 +247,6 @@ export class SkyAlertAuthManager {
     this.sessionTtlMs = options?.sessionTtlMs ?? 8 * 60 * 60 * 1000;
 
     if (adminPass) {
-      this.adminConfiguredFromEnv = true;
       this.setCredential('admin', 'ADMIN', adminPass);
     }
     if (operatorPass) {
@@ -277,11 +275,6 @@ export class SkyAlertAuthManager {
     return Array.from(this.trustedOrigins);
   }
 
-  isBootstrapRequired(): boolean {
-    if (this.isProduction) return false;
-    return !this.adminConfiguredFromEnv && !this.hasAdminAccount();
-  }
-
   hasAdminAccount(): boolean {
     for (const cred of this.credentials.values()) {
       if (cred.role === 'ADMIN') return true;
@@ -289,19 +282,8 @@ export class SkyAlertAuthManager {
     return false;
   }
 
-  bootstrapAdmin(passcode: string, username = 'admin'): { ok: boolean; error?: string } {
-    if (this.isProduction) {
-      return { ok: false, error: 'Public administrator bootstrap is disabled in production mode.' };
-    }
-    if (!this.isBootstrapRequired()) {
-      return { ok: false, error: 'Admin account is already initialized.' };
-    }
-    if (!passcode || passcode.length < 10) {
-      return { ok: false, error: 'Administrator passcode must be at least 10 characters.' };
-    }
-    const cleanUser = username.trim().toLowerCase() || 'admin';
-    this.setCredential(cleanUser, 'ADMIN', passcode);
-    return { ok: true };
+  hasAnyAccount(): boolean {
+    return this.credentials.size > 0;
   }
 
   provisionRoleAccount(username: string, role: 'OPERATOR' | 'VIEWER', passcode: string) {

@@ -244,3 +244,158 @@ export interface SystemDaemonStats {
   lastEmailDispatchStatus?: string;
   autoClearedNormalCount?: number;
 }
+
+export type WallboardVerificationState =
+  | 'CONFIRMED'
+  | 'REPORTED'
+  | 'UNDER_VERIFICATION'
+  | 'RESOLVED';
+
+export interface WallboardAirportInfo {
+  code: string;
+  name: string;
+  city: string;
+  country: string;
+  region: string;
+}
+
+export interface WallboardIncident {
+  id: string;
+  headline: string;
+  summary: string;
+  disruptionType: string;
+  sourceCategory: IngestedNewsItem['sourceCategory'];
+  severity: AlertSeverity;
+  incidentStatus: 'ACTIVE' | 'RESOLVED';
+  verificationState: WallboardVerificationState;
+  verificationConfidence: string;
+  primaryAirport: WallboardAirportInfo | null;
+  affectedAirports: WallboardAirportInfo[];
+  affectedAirlines: string[];
+  impactedFIRs: string[];
+  primaryCorridors: string[];
+  delayCancellationSummary: string;
+  delayCancellationVerified: boolean;
+  estimatedDelayedFlights: number | null;
+  estimatedCancelledFlights: number | null;
+  avgDelayMinutes: number | null;
+  telemetrySource: IngestedNewsItem['telemetrySource'] | 'UNVERIFIED';
+  sourceAttribution: string;
+  verifiedBy: string[];
+  lastVerifiedAt: string | null;
+  reportedAt: string;
+  resolvedAt: string | null;
+  notamCode: string | null;
+  recommendedAction: string | null;
+}
+
+export type BroadcastPriority = 'CRITICAL' | 'HIGH' | 'NORMAL';
+
+export type BroadcastStatus = 'DRAFT' | 'PUBLISHED' | 'COMPLETED' | 'CANCELLED';
+
+export type BroadcastDeliveryStatus = 'PENDING_PUBLICATION' | 'PUBLISHED' | 'VIEWED';
+
+export type BroadcastAckStatus = 'PENDING' | 'ACKNOWLEDGED' | 'COMPLETED';
+
+export interface DepartmentGroup {
+  id: number;
+  code: string;
+  name: string;
+  description: string;
+  isActive: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BroadcastRecipientRecord {
+  id: number;
+  broadcastId: string;
+  departmentId: number;
+  departmentCode: string;
+  departmentName: string;
+  deliveryStatus: BroadcastDeliveryStatus;
+  ackStatus: BroadcastAckStatus;
+  viewedBy: string | null;
+  viewedAt: string | null;
+  acknowledgedBy: string | null;
+  acknowledgedByRole: string | null;
+  acknowledgedAt: string | null;
+  completedBy: string | null;
+  completedAt: string | null;
+  responseNote: string | null;
+  updatedAt: string;
+}
+
+export interface BroadcastAuditEntry {
+  id: number;
+  broadcastId: string | null;
+  departmentId: number | null;
+  action: string;
+  actorUsername: string;
+  actorRole: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface InternalBroadcast {
+  id: string;
+  linkedIncidentId: string;
+  linkedIncidentHeadline: string;
+  linkedIncidentSeverity: AlertSeverity;
+  linkedIncidentAirports: string[];
+  title: string;
+  message: string;
+  priority: BroadcastPriority;
+  status: BroadcastStatus;
+  createdBy: string;
+  createdByRole: string;
+  publishedBy: string | null;
+  publishedAt: string | null;
+  cancelledBy: string | null;
+  cancelledAt: string | null;
+  cancelReason: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  recipients: BroadcastRecipientRecord[];
+  summary: {
+    totalRecipients: number;
+    viewedCount: number;
+    acknowledgedCount: number;
+    completedCount: number;
+    outstandingCount: number;
+    outstandingDepartments: string[];
+  };
+}
+
+export interface WallboardBroadcastSummary {
+  id: string;
+  linkedIncidentId: string;
+  linkedIncidentHeadline: string;
+  linkedIncidentSeverity: AlertSeverity;
+  linkedIncidentAirports: string[];
+  title: string;
+  message: string;
+  priority: BroadcastPriority;
+  publishedAt: string;
+  targetDepartments: string[];
+  acknowledgedCount: number;
+  completedCount: number;
+  totalDepartments: number;
+  outstandingDepartments: string[];
+}
+
+export interface WallboardPayload {
+  generatedAt: string;
+  lastSuccessfulRefreshAt: string | null;
+  lastScanAttemptAt: string | null;
+  lastScanError: string | null;
+  isPolling: boolean;
+  systemArmed: boolean;
+  pollingIntervalSeconds: number;
+  isStale: boolean;
+  incidents: WallboardIncident[];
+  broadcasts?: WallboardBroadcastSummary[];
+}
+

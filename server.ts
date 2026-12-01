@@ -13,19 +13,22 @@ import {
   parseTrustProxySetting,
   SkyAlertAuthManager,
   type TrustProxyConfig,
-} from './src/server/auth.js';
+} from './src/server/auth.ts';
 import {
   maskSecret,
   redactDaemonConfig,
   sanitizeSecretText,
   SECRET_CONFIG_KEYS,
   stripSecretsForDisk,
-} from './src/server/redaction.js';
+} from './src/server/redaction.ts';
 import {
-  AuthBootstrapSchema,
+  AcknowledgeBroadcastSchema,
   AuthLoginSchema,
   AuthRoleCreateSchema,
+  CancelBroadcastSchema,
   ConfigUpdateSchema,
+  CreateBroadcastSchema,
+  CreateDepartmentSchema,
   DispatchItemSchema,
   ManualIngestSchema,
   ResolveItemSchema,
@@ -33,8 +36,18 @@ import {
   TestTeamsSchema,
   TestTeamsWelcomeSchema,
   TestWhatsAppSchema,
-} from './src/server/schemas.js';
-import { safeOutboundHttpsRequest, validateOutboundUrl } from './src/server/ssrf.js';
+  UpdateBroadcastDraftSchema,
+  UpdateDepartmentSchema,
+  ViewBroadcastSchema,
+} from './src/server/schemas.ts';
+import { safeOutboundHttpsRequest, validateOutboundUrl } from './src/server/ssrf.ts';
+import { db, isSqlConfigured } from './src/db/index.ts';
+import {
+  BroadcastStoreError,
+  createPgBroadcastStore,
+  type BroadcastStore,
+} from './src/db/broadcastStore.ts';
+import { isWallboardDataStale, projectWallboardIncident } from './src/utils/wallboardUtils.ts';
 import type {
   AlertSeverity,
   EmailDispatchReceipt,
@@ -42,8 +55,10 @@ import type {
   SystemDaemonConfig,
   SystemDaemonStats,
   TeamsDispatchReceipt,
+  WallboardBroadcastSummary,
+  WallboardPayload,
   WhatsAppDispatchReceipt,
-} from './src/types/alert.js';
+} from './src/types/alert.ts';
 
 dotenv.config();
 
@@ -530,6 +545,9 @@ let scanGeneration = 0;
 let isPollingInProgress = false;
 let activePollAbortController: AbortController | null = null;
 let activePollPromise: Promise<unknown> | null = null;
+let lastSuccessfulPollAt: string | null = null;
+let lastScanAttemptAt: string | null = null;
+let lastPollError: string | null = null;
 
 function isScanCancelled(signal?: AbortSignal, expectedGeneration?: number): boolean {
   if (signal?.aborted) return true;
@@ -3858,6 +3876,7 @@ export interface CreateAppOptions {
   ) => Promise<PollScanSummary>;
   outboundRequestFn?: typeof safeOutboundHttpsRequest;
   geminiGenerateContentFn?: GeminiGenerateContentFn;
+  broadcastStore?: BroadcastStore | null;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -3879,6 +3898,9 @@ export function createApp(options: CreateAppOptions = {}) {
     }
     sseClients.clear();
     isPollingInProgress = false;
+    lastSuccessfulPollAt = null;
+    lastScanAttemptAt = null;
+    lastPollError = null;
     daemonConfig = loadSavedConfig(options.skipDiskConfig);
   } else if (options.skipDiskConfig) {
     daemonConfig = loadSavedConfig(true);
@@ -3900,6 +3922,13 @@ export function createApp(options: CreateAppOptions = {}) {
     sessionTtlMs: options.sessionTtlMs,
   });
   activeAuthManager = authManager;
+
+  const broadcastStore: BroadcastStore | null =
+    options.broadcastStore !== undefined
+      ? options.broadcastStore
+      : isSqlConfigured()
+      ? createPgBroadcastStore(db)
+      : null;
 
   const validateOriginAndCsrf = createOriginAndCsrfValidator({
     isProduction,
@@ -3936,6 +3965,7 @@ export function createApp(options: CreateAppOptions = {}) {
     isPollingInProgress = true;
 
     const generation = scanGeneration;
+    lastScanAttemptAt = new Date().toISOString();
     const ac = new AbortController();
     activePollAbortController = ac;
     let watchdog: NodeJS.Timeout | null = null;
@@ -3976,11 +4006,16 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const result = await Promise.race([execPromise, timeoutPromise]);
       throwIfScanCancelled(ac.signal, generation, 'post-race commit');
+      lastSuccessfulPollAt = new Date().toISOString();
+      lastPollError = null;
       return { busy: false, result };
     } catch (err) {
       if (timedOut) {
         // Suppress unhandled rejection on background execPromise when watchdog resolves first
         execPromise.catch(() => undefined);
+      }
+      if (generation === scanGeneration) {
+        lastPollError = sanitizeSecretText(err instanceof Error ? err.message : String(err));
       }
       throw err;
     } finally {
@@ -4051,44 +4086,14 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     res.json({
-      bootstrapRequired: authManager.isBootstrapRequired(),
       authConfigured: authManager.hasAdminAccount(),
       productionMode: authManager.isProductionMode(),
     });
   });
 
-  app.post('/api/auth/bootstrap', validateOriginAndCsrf, authLimiter, (req: Request, res: Response) => {
-    if (authManager.isProductionMode()) {
-      res.status(403).json({ error: 'Public administrator bootstrap is disabled in production mode.' });
-      return;
-    }
-
-    const parsed = AuthBootstrapSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Validation failed', details: parsed.error.issues.map((i) => i.message) });
-      return;
-    }
-
-    const result = authManager.bootstrapAdmin(parsed.data.passcode, parsed.data.username || 'admin');
-    if (!result.ok) {
-      res.status(403).json({ error: result.error });
-      return;
-    }
-
-    const session = authManager.issueSession(parsed.data.username || 'admin', 'ADMIN');
-    res.json({
-      token: session.token,
-      user: {
-        username: session.username,
-        role: session.role,
-        expiresAt: session.expiresAt,
-      },
-    });
-  });
-
   app.post('/api/auth/login', validateOriginAndCsrf, authLimiter, (req: Request, res: Response) => {
-    if (authManager.isBootstrapRequired()) {
-      res.status(403).json({ error: 'Initial administrator setup is required before signing in.' });
+    if (!authManager.hasAnyAccount()) {
+      res.status(503).json({ error: 'Authentication is not configured on the server.' });
       return;
     }
 
@@ -4231,6 +4236,53 @@ export function createApp(options: CreateAppOptions = {}) {
       stats: calculateDaemonStats(),
     });
   });
+
+  app.get(
+    '/api/wallboard',
+    authManager.requireAuth,
+    authManager.requireRole('VIEWER'),
+    async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const operationalItems = newsItems.filter(
+          (item) => !item.isFilteredOut && !item.isDuplicateDropped
+        );
+        const incidents = operationalItems.map(projectWallboardIncident);
+        const isStale =
+          !daemonConfig.systemArmed ||
+          lastPollError !== null ||
+          isWallboardDataStale(lastSuccessfulPollAt, daemonConfig.pollingIntervalSeconds);
+
+        let wallboardBroadcasts: WallboardBroadcastSummary[] = [];
+        if (broadcastStore) {
+          try {
+            wallboardBroadcasts = await broadcastStore.listWallboardBroadcasts();
+          } catch (dbErr) {
+            console.warn(
+              '[SkyAlert] Wallboard broadcasts unavailable:',
+              sanitizeSecretText(dbErr instanceof Error ? dbErr.message : String(dbErr))
+            );
+          }
+        }
+
+        const payload: WallboardPayload = {
+          generatedAt: new Date().toISOString(),
+          lastSuccessfulRefreshAt: lastSuccessfulPollAt,
+          lastScanAttemptAt,
+          lastScanError: lastPollError,
+          isPolling: isPollingInProgress,
+          systemArmed: daemonConfig.systemArmed,
+          pollingIntervalSeconds: daemonConfig.pollingIntervalSeconds,
+          isStale,
+          incidents,
+          broadcasts: wallboardBroadcasts,
+        };
+
+        res.json(payload);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   app.post(
     '/api/system/config',
@@ -4753,6 +4805,9 @@ export function createApp(options: CreateAppOptions = {}) {
       trackedIncidents.clear();
       reportedErrorMessages.clear();
       flightAwareCache.clear();
+      lastSuccessfulPollAt = null;
+      lastScanAttemptAt = null;
+      lastPollError = null;
       broadcastSSE('RESET', { newsItems, stats: calculateDaemonStats() });
       if (!isPollingInProgress && daemonConfig.systemArmed && options.enableAutoPolling !== false) {
         runPollWithLock().catch((err) =>
@@ -4763,8 +4818,384 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   );
 
+  // --------------------------------------------------------------------------
+  // STAGE 2C: INTERNAL INCIDENT BROADCASTING & DEPARTMENT COORDINATION
+  // --------------------------------------------------------------------------
+
+  const requireBroadcastStore = (_req: Request, res: Response): BroadcastStore | null => {
+    if (!broadcastStore) {
+      res.status(503).json({ error: 'Broadcast persistence database is not configured.' });
+      return null;
+    }
+    return broadcastStore;
+  };
+
+  app.get(
+    '/api/departments',
+    authManager.requireAuth,
+    authManager.requireRole('VIEWER'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      try {
+        const includeInactive = req.query.includeInactive === 'true' && req.user?.role !== 'VIEWER';
+        const list = await store.listDepartments(includeInactive);
+        res.json({ departments: list });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/departments',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const parsed = CreateDepartmentSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid department payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+      try {
+        const department = await store.createDepartment(parsed.data, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        broadcastSSE('BROADCAST_UPDATED', { type: 'DEPARTMENT_CREATED', departmentId: department.id });
+        res.status(201).json({ department });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.patch(
+    '/api/departments/:id',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid department ID.' });
+        return;
+      }
+      const parsed = UpdateDepartmentSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid department update payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+      try {
+        const department = await store.updateDepartment(id, parsed.data, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        broadcastSSE('BROADCAST_UPDATED', { type: 'DEPARTMENT_UPDATED', departmentId: department.id });
+        res.json({ department });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/broadcasts',
+    authManager.requireAuth,
+    authManager.requireRole('VIEWER'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      try {
+        const redactForViewer = req.user?.role === 'VIEWER';
+        const list = await store.listBroadcasts({ redactForViewer });
+        res.json({ broadcasts: list });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/broadcasts',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const parsed = CreateBroadcastSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid broadcast payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+
+      const incident = newsItems.find(
+        (item) =>
+          item.id === parsed.data.linkedIncidentId &&
+          !item.isFilteredOut &&
+          !item.isDuplicateDropped
+      );
+      if (!incident) {
+        res.status(404).json({ error: 'Linked active disruption incident not found.' });
+        return;
+      }
+
+      try {
+        const broadcast = await store.createBroadcast(
+          {
+            title: parsed.data.title,
+            message: parsed.data.message,
+            priority: parsed.data.priority,
+            departmentIds: parsed.data.departmentIds,
+            publishImmediately: parsed.data.publishImmediately,
+          },
+          {
+            id: incident.id,
+            headline: incident.headline,
+            severity: incident.severity,
+            airports: incident.impactedAirports || [],
+          },
+          {
+            username: req.user!.username,
+            role: req.user!.role,
+          }
+        );
+        broadcastSSE('BROADCAST_UPDATED', {
+          type: broadcast.status === 'PUBLISHED' ? 'BROADCAST_PUBLISHED' : 'BROADCAST_DRAFT_CREATED',
+          broadcastId: broadcast.id,
+        });
+        res.status(201).json({ broadcast });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.patch(
+    '/api/broadcasts/:id',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const broadcastId = String(req.params.id || '').trim();
+      if (!broadcastId || broadcastId.length > 64) {
+        res.status(400).json({ error: 'Invalid broadcast ID.' });
+        return;
+      }
+      const parsed = UpdateBroadcastDraftSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid draft broadcast update payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+      try {
+        const broadcast = await store.updateDraftBroadcast(broadcastId, parsed.data, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        broadcastSSE('BROADCAST_UPDATED', { type: 'BROADCAST_DRAFT_UPDATED', broadcastId: broadcast.id });
+        res.json({ broadcast });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/broadcasts/:id/publish',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const broadcastId = String(req.params.id || '').trim();
+      if (!broadcastId || broadcastId.length > 64) {
+        res.status(400).json({ error: 'Invalid broadcast ID.' });
+        return;
+      }
+      try {
+        const broadcast = await store.publishBroadcast(broadcastId, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        broadcastSSE('BROADCAST_UPDATED', { type: 'BROADCAST_PUBLISHED', broadcastId: broadcast.id });
+        res.json({ broadcast });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/broadcasts/:id/cancel',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const broadcastId = String(req.params.id || '').trim();
+      if (!broadcastId || broadcastId.length > 64) {
+        res.status(400).json({ error: 'Invalid broadcast ID.' });
+        return;
+      }
+      const parsed = CancelBroadcastSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid broadcast cancellation payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+      try {
+        const broadcast = await store.cancelBroadcast(broadcastId, parsed.data.reason, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        broadcastSSE('BROADCAST_UPDATED', { type: 'BROADCAST_CANCELLED', broadcastId: broadcast.id });
+        res.json({ broadcast });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/broadcasts/:id/view',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const broadcastId = String(req.params.id || '').trim();
+      if (!broadcastId || broadcastId.length > 64) {
+        res.status(400).json({ error: 'Invalid broadcast ID.' });
+        return;
+      }
+      const parsed = ViewBroadcastSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid department view payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+      try {
+        const broadcast = await store.markBroadcastViewed(broadcastId, parsed.data.departmentId, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        broadcastSSE('BROADCAST_UPDATED', { type: 'BROADCAST_VIEWED', broadcastId: broadcast.id });
+        res.json({ broadcast });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/broadcasts/:id/acknowledge',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const broadcastId = String(req.params.id || '').trim();
+      if (!broadcastId || broadcastId.length > 64) {
+        res.status(400).json({ error: 'Invalid broadcast ID.' });
+        return;
+      }
+      const parsed = AcknowledgeBroadcastSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid acknowledgement payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+      try {
+        const broadcast = await store.acknowledgeBroadcast(
+          broadcastId,
+          {
+            departmentId: parsed.data.departmentId,
+            responseNote: parsed.data.responseNote,
+            markCompleted: parsed.data.markCompleted,
+          },
+          {
+            username: req.user!.username,
+            role: req.user!.role,
+          }
+        );
+        broadcastSSE('BROADCAST_UPDATED', { type: 'BROADCAST_ACKNOWLEDGED', broadcastId: broadcast.id });
+        res.json({ broadcast });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/broadcasts/:id/audit',
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireBroadcastStore(req, res);
+      if (!store) return;
+      const broadcastId = String(req.params.id || '').trim();
+      if (!broadcastId || broadcastId.length > 64) {
+        res.status(400).json({ error: 'Invalid broadcast ID.' });
+        return;
+      }
+      try {
+        const auditLogs = await store.getBroadcastAuditLogs(broadcastId);
+        res.json({ auditLogs });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // Unmatched API endpoints return JSON 404 instead of falling through to SPA HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Centralized Error Handler — hides stack traces, PII, and internal secrets
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof BroadcastStoreError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     if (err instanceof PollTimeoutError) {
       res.status(504).json({ error: err.message });
       return;
@@ -4808,7 +5239,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
 async function startServer() {
   const port = Number(process.env.PORT) || 3000;
-  const { app, runPollWithLock } = createApp();
+  const { app, authManager, runPollWithLock } = createApp();
   const isProduction = process.env.NODE_ENV === 'production';
 
   if (!isProduction) {
@@ -4828,6 +5259,9 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`SkyAlert live flight disruption system running on 0.0.0.0:${port} [${process.env.NODE_ENV || 'development'}]`);
+    if (!authManager.hasAdminAccount()) {
+      console.warn('[SkyAlert] Notice: Admin credentials are not configured in environment variables (SKYALERT_ADMIN_PASSCODE).');
+    }
     if (daemonConfig.systemArmed) {
       runPollWithLock()
         .then((outcome) => {

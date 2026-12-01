@@ -312,8 +312,8 @@ export const TeamsConnectionBanner: React.FC<TeamsConnectionBannerProps> = ({
   };
 
   return (
-    <div className="rounded-3xl bg-white/[0.03] backdrop-blur-2xl border border-white/[0.08] shadow-[0_20px_50px_rgba(0,0,0,0.5)] p-5 md:p-7 space-y-6">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-white/[0.06] pb-5">
+    <div className="rounded-xl bg-[#0d1523] border border-slate-800 p-5 md:p-6 space-y-5">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div>
           <div className="flex items-center gap-2 text-xs font-medium text-slate-400 mb-1">
             <span>Notification Delivery Channels</span>
@@ -323,7 +323,7 @@ export const TeamsConnectionBanner: React.FC<TeamsConnectionBannerProps> = ({
               Secrets Redacted Server-Side
             </span>
           </div>
-          <h2 className="text-xl md:text-2xl font-semibold text-white tracking-tight">
+          <h2 className="text-lg md:text-xl font-semibold text-white tracking-tight">
             Broadcast Channels & Operational Lines
           </h2>
           <p className="text-xs text-slate-400 mt-1 max-w-2xl leading-relaxed">
@@ -332,7 +332,7 @@ export const TeamsConnectionBanner: React.FC<TeamsConnectionBannerProps> = ({
         </div>
 
         {/* 3-Line Switcher */}
-        <div className="flex items-center gap-1 p-1 bg-white/[0.04] border border-white/[0.08] rounded-xl self-start md:self-center">
+        <div className="flex items-center gap-1 p-1 bg-[#09101b] border border-slate-800 rounded-lg self-start md:self-center">
           <button
             onClick={() => setActiveLine('WHATSAPP')}
             className={`px-3.5 py-2 text-xs font-medium rounded-lg flex items-center gap-2 transition-all ${
