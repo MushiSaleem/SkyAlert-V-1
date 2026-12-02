@@ -246,6 +246,7 @@ describe('Stage 1 Express Control Plane Security & Regression Tests', () => {
       adminPasscode: '',
       operatorPasscode: '',
       viewerPasscode: '',
+      userStore: null,
       sessionSecret: 'test-bootstrap-secret-minimum-32-chars!!',
       enableAutoPolling: false,
       resetStateOnCreate: true,
@@ -263,7 +264,7 @@ describe('Stage 1 Express Control Plane Security & Regression Tests', () => {
       username: 'admin',
       passcode: ADMIN_PASS,
     });
-    expect(preLogin.status).toBe(503);
+    expect(preLogin.status).toBe(401);
     expect(preLogin.body.token).toBeUndefined();
 
     const boot = await postWithCsrf(request(app), '/api/auth/bootstrap').send({
@@ -980,7 +981,7 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
     // Protected read endpoint remains fail-closed (401)
     expect((await request(unconfiguredProd.app).get('/api/system')).status).toBe(401);
 
-    // 2. Missing or weak SKYALERT_ADMIN_PASSCODE with valid APP_URL leaves admin disabled (503/401 fail-closed)
+    // 2. Missing or weak SKYALERT_ADMIN_PASSCODE with valid APP_URL leaves admin disabled (401 fail-closed JSON, never 503 proxy-intercepted)
     const missingPassProd = buildTestApp({
       nodeEnv: 'production',
       adminPasscode: '',
@@ -994,7 +995,7 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
       .set('Origin', 'https://skyalert.example.com')
       .set('X-Requested-With', 'SkyAlert-UI')
       .send({ username: 'admin', passcode: ADMIN_PASS });
-    expect(loginNoPass.status).toBe(503);
+    expect(loginNoPass.status).toBe(401);
     expect(loginNoPass.body.ok).toBe(false);
     expect(loginNoPass.body.token).toBeUndefined();
 
@@ -1011,7 +1012,7 @@ describe('Stage 1.2 Targeted Corrections — Auth, Proxy, SSE, Non-Destructive T
       .set('Origin', 'https://skyalert.example.com')
       .set('X-Requested-With', 'SkyAlert-UI')
       .send({ username: 'admin', passcode: 'short-pass' });
-    expect(loginWeakPass.status).toBe(503);
+    expect(loginWeakPass.status).toBe(401);
     expect(loginWeakPass.body.ok).toBe(false);
     expect(loginWeakPass.body.token).toBeUndefined();
 

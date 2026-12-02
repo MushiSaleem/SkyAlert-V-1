@@ -83,3 +83,17 @@ export const broadcastAuditLogs = pgTable('broadcast_audit_logs', {
   details: text('details').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const opsUsers = pgTable('ops_users', {
+  id: serial('id').primaryKey(),
+  userKey: text('user_key').notNull().unique(),
+  displayName: text('display_name').notNull(),
+  role: text('role').notNull(),
+  pinSalt: text('pin_salt').notNull(),
+  pinHash: text('pin_hash').notNull(),
+  isActive: boolean('is_active').notNull().default(true),
+  createdBy: text('created_by').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
+});

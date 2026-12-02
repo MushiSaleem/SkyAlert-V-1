@@ -29,8 +29,10 @@ import {
   ConfigUpdateSchema,
   CreateBroadcastSchema,
   CreateDepartmentSchema,
+  CreateOpsUserSchema,
   DispatchItemSchema,
   ManualIngestSchema,
+  ResetOpsUserPinSchema,
   ResolveItemSchema,
   TestEmailSchema,
   TestTeamsSchema,
@@ -38,6 +40,8 @@ import {
   TestWhatsAppSchema,
   UpdateBroadcastDraftSchema,
   UpdateDepartmentSchema,
+  UpdateIncidentSchema,
+  UpdateOpsUserSchema,
   ViewBroadcastSchema,
 } from './src/server/schemas.ts';
 import { safeOutboundHttpsRequest, validateOutboundUrl } from './src/server/ssrf.ts';
@@ -47,6 +51,11 @@ import {
   createPgBroadcastStore,
   type BroadcastStore,
 } from './src/db/broadcastStore.ts';
+import {
+  UserStoreError,
+  createPgUserStore,
+  type UserStore,
+} from './src/db/userStore.ts';
 import { isWallboardDataStale, projectWallboardIncident } from './src/utils/wallboardUtils.ts';
 import type {
   AlertSeverity,
@@ -55,6 +64,7 @@ import type {
   SystemDaemonConfig,
   SystemDaemonStats,
   TeamsDispatchReceipt,
+  UserRole,
   WallboardBroadcastSummary,
   WallboardPayload,
   WhatsAppDispatchReceipt,
@@ -112,11 +122,40 @@ function getIncidentFingerprint(headline: string, category: string, sourceFeedKe
 // TEAMS FORMATTERS
 // --------------------------------------------------------------------------
 
+function getServerHonestTelemetry(item: Partial<IngestedNewsItem>): {
+  delayedLabel: string;
+  cancelledLabel: string;
+  avgDelayLabel: string;
+} {
+  const delayed = item.estimatedDelayedFlights || 0;
+  const cancelled = item.estimatedCancelledFlights || 0;
+  const avg = item.avgDelayMinutes || 0;
+  const isVerifiedSource =
+    item.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+    item.telemetrySource === 'HEADLINE_REPORTED' ||
+    (item.telemetrySource === undefined && (delayed > 0 || cancelled > 0));
+
+  if (!isVerifiedSource) {
+    return {
+      delayedLabel: 'Not yet verified',
+      cancelledLabel: 'Not yet verified',
+      avgDelayLabel: avg > 0 ? `+${avg} mins` : 'Not yet verified',
+    };
+  }
+
+  return {
+    delayedLabel: delayed > 0 ? `${delayed.toLocaleString()} flights` : 'Not yet verified',
+    cancelledLabel: cancelled > 0 ? `${cancelled.toLocaleString()} flights` : 'Not yet verified',
+    avgDelayLabel: avg > 0 ? `+${avg} mins (~${(avg / 60).toFixed(1)} hrs)` : 'Not yet verified',
+  };
+}
+
 function buildTeamsMessageCard(item: IngestedNewsItem) {
   const isCritical = item.severity === 'CRITICAL';
   const isHigh = item.severity === 'HIGH';
   const themeColor = isCritical ? 'D83B01' : isHigh ? 'FF8C00' : '0078D4';
   const statusEmoji = isCritical ? '🚨' : isHigh ? '⚠️' : '⚡';
+  const telemetry = getServerHonestTelemetry(item);
 
   return {
     '@type': 'MessageCard',
@@ -130,9 +169,9 @@ function buildTeamsMessageCard(item: IngestedNewsItem) {
         text: item.summary,
         facts: [
           { name: 'Disaster Category', value: item.sourceCategory.replace(/_/g, ' ') },
-          { name: 'Estimated Delayed Flights', value: `${item.estimatedDelayedFlights.toLocaleString()} flights` },
-          { name: 'Estimated Cancellations', value: `${item.estimatedCancelledFlights.toLocaleString()} flights` },
-          { name: 'Average Delay Ripple', value: `+${item.avgDelayMinutes} mins (~${(item.avgDelayMinutes / 60).toFixed(1)} hrs)` },
+          { name: 'Delayed Flights', value: telemetry.delayedLabel },
+          { name: 'Cancellations', value: telemetry.cancelledLabel },
+          { name: 'Average Delay Ripple', value: telemetry.avgDelayLabel },
           { name: 'Impacted Hubs', value: item.impactedAirports.join(', ') || 'Global routing' },
           { name: 'Impacted FIRs / Corridors', value: item.impactedFIRs.concat(item.primaryCorridors).join(' | ') || 'Transcontinental' },
           { name: 'NOTAM / Bulletin Ref', value: item.notamCode || 'URGENT-NOTAM-ADVISORY' },
@@ -145,14 +184,14 @@ function buildTeamsMessageCard(item: IngestedNewsItem) {
 }
 
 // --------------------------------------------------------------------------
-// NOISE FILTER SCORING ENGINE
+// NOISE FILTER SCORING ENGINE (Evidence-based, zero fabricated impact scores)
 // --------------------------------------------------------------------------
 
 function evaluateNewsNoiseFilter(
   item: Partial<IngestedNewsItem>,
   config?: Partial<SystemDaemonConfig>
 ) {
-  const minSeverity = config?.minSeverity || 'MEDIUM';
+  const minSeverity = config?.minSeverity || 'HIGH';
   const minFlightImpact = config?.minFlightImpact ?? 40;
 
   // If deterministic classifier already tagged this as LOW (e.g. PR award, routine curfew, or noise), preserve LOW
@@ -194,6 +233,8 @@ function evaluateNewsNoiseFilter(
   }
 
   const totalFlightsImpacted = (item.estimatedDelayedFlights || 0) + (item.estimatedCancelledFlights || 0);
+  const avgDelay = item.avgDelayMinutes || 0;
+
   if (totalFlightsImpacted >= 1000) {
     score += 36;
   } else if (totalFlightsImpacted >= 350) {
@@ -202,8 +243,22 @@ function evaluateNewsNoiseFilter(
     score += 20;
   } else if (totalFlightsImpacted >= 40) {
     score += 12;
+  } else if (totalFlightsImpacted > 0) {
+    score += 4;
   } else {
-    score += 3;
+    // When live flight count telemetry is not yet available, score from verified operational significance rather than inventing flight numbers
+    if (item.severity === 'CRITICAL') {
+      score += 32;
+    } else if (item.severity === 'HIGH') {
+      score += 22;
+    } else if (item.severity === 'MEDIUM') {
+      score += 10;
+    }
+    if (avgDelay >= 120) {
+      score += 10;
+    } else if (avgDelay >= 45) {
+      score += 5;
+    }
   }
 
   const firCount = item.impactedFIRs?.length || 0;
@@ -220,9 +275,26 @@ function evaluateNewsNoiseFilter(
     'SEA', 'DEN', 'MSP', 'IAH', 'MCO', 'BOS', 'ZRH', 'MAD',
     'TPE', 'BKK', 'DEL', 'BOM', 'YYZ', 'GRU', 'POM'
   ];
+  const airportCount = item.impactedAirports?.length || 0;
   const hasMegaHub = item.impactedAirports?.some((hub) => megaHubs.includes(hub.toUpperCase()));
   if (hasMegaHub) {
     score += 12;
+  }
+  if (airportCount >= 4) {
+    score += 8;
+  } else if (airportCount >= 2) {
+    score += 4;
+  }
+
+  // Verification confidence weighting
+  const corroboratingSources = item.verifiedBy?.length || 0;
+  if (item.verificationStatus === 'CROSS_VERIFIED' || corroboratingSources >= 2) {
+    score += 6;
+  } else if (
+    item.verificationStatus === 'OFFICIAL_PRIMARY' ||
+    item.verificationStatus === 'MULTI_WIRE_CONFIRMED'
+  ) {
+    score += 4;
   }
 
   const finalScore = Math.min(100, Math.max(5, score));
@@ -251,7 +323,19 @@ function evaluateNewsNoiseFilter(
   const isCriticalHazardOverride =
     (item.sourceCategory === 'VOLCANO_VAAC' && calculatedSeverity !== 'LOW') ||
     (item.sourceCategory === 'EARTHQUAKE_SEISMIC' && (calculatedSeverity === 'CRITICAL' || calculatedSeverity === 'HIGH'));
-  const passesFlightThreshold = totalFlightsImpacted >= minFlightImpact || isCriticalHazardOverride;
+  const isOperationalImpactWithoutCounts =
+    totalFlightsImpacted === 0 &&
+    (calculatedSeverity === 'CRITICAL' || calculatedSeverity === 'HIGH') &&
+    (airportCount > 0 ||
+      firCount > 0 ||
+      item.verificationStatus === 'OFFICIAL_PRIMARY' ||
+      item.verificationStatus === 'CROSS_VERIFIED' ||
+      item.verificationStatus === 'MULTI_WIRE_CONFIRMED' ||
+      isCriticalHazardOverride);
+  const passesFlightThreshold =
+    totalFlightsImpacted >= minFlightImpact ||
+    isCriticalHazardOverride ||
+    isOperationalImpactWithoutCounts;
   const passesSeverityThreshold = currentSeverityRank >= minSeverityRank && calculatedSeverity !== 'LOW';
 
   if (!passesSeverityThreshold || !passesFlightThreshold) {
@@ -259,7 +343,7 @@ function evaluateNewsNoiseFilter(
     if (calculatedSeverity === 'LOW') {
       reason = `DROPPED AS LOW NOISE: Priority score ${finalScore}/100. Routine local delay or isolated ground friction does not qualify for broadcast.`;
     } else if (!passesFlightThreshold) {
-      reason = `DROPPED AS LOW NOISE: Affected flight volume (${totalFlightsImpacted} flights) is below minimum threshold (${minFlightImpact} flights).`;
+      reason = `DROPPED AS LOW NOISE: Reported/verified flight impact (${totalFlightsImpacted} flights) is below minimum threshold (${minFlightImpact} flights).`;
     } else {
       reason = `SUPPRESSED: Severity ${calculatedSeverity} is below configured minimum (${minSeverity}).`;
     }
@@ -272,11 +356,16 @@ function evaluateNewsNoiseFilter(
     };
   }
 
+  const volumeDesc =
+    totalFlightsImpacted > 0
+      ? `${totalFlightsImpacted.toLocaleString()} flights affected across ${item.impactedAirports?.join(', ') || 'affected hubs'}.`
+      : `Operational hub/airspace scope: ${item.impactedAirports?.join(', ') || item.impactedFIRs?.join(', ') || 'affected region'} (flight count telemetry pending verification).`;
+
   return {
     allowBroadcast: true,
     severity: calculatedSeverity,
     priorityScore: finalScore,
-    reason: `QUALIFIED FOR BROADCAST: ${calculatedSeverity} priority with disruption score ${finalScore}/100. ~${totalFlightsImpacted.toLocaleString()} flights impacted across ${item.impactedAirports?.join(', ') || 'affected hubs'}.`,
+    reason: `QUALIFIED FOR OPERATIONS: ${calculatedSeverity} priority with disruption score ${finalScore}/100. ${volumeDesc}`,
   };
 }
 
@@ -318,7 +407,7 @@ const DEFAULT_DAEMON_CONFIG: SystemDaemonConfig = {
   // Pipeline & Anti-Duplicate Controls
   systemArmed: true,
   pollingIntervalSeconds: 20,
-  minSeverity: 'MEDIUM',
+  minSeverity: 'HIGH',
   minFlightImpact: 40,
   soundAlertEnabled: false,
   dedupEnabled: true,
@@ -414,6 +503,16 @@ function closeSseSessionsForJti(jti: string) {
   }
 }
 
+function closeSseSessionsForJtis(jtis: string[]) {
+  if (jtis.length === 0) return;
+  const set = new Set(jtis);
+  for (const entry of Array.from(sseClients.values())) {
+    if (set.has(entry.jti)) {
+      closeSseClient(entry);
+    }
+  }
+}
+
 function pruneExpiredSseClients() {
   const nowMs = Date.now();
   for (const entry of Array.from(sseClients.values())) {
@@ -494,11 +593,13 @@ function calculateDaemonStats(): SystemDaemonStats {
     lastEmailDispatchTimestamp,
     lastEmailDispatchStatus,
     autoClearedNormalCount,
+    ...(lastDegradedFeeds.length > 0 ? { degradedFeeds: [...lastDegradedFeeds] } : {}),
   };
 }
 
 function formatWhatsAppNotification(item: IngestedNewsItem): string {
   const emoji = item.severity === 'CRITICAL' ? '🚨🚨 *CRITICAL FLIGHT DISASTER*' : item.severity === 'HIGH' ? '⚠️ *HIGH FLIGHT DELAY ALERT*' : '⚡ *MEDIUM DISRUPTION*';
+  const telemetry = getServerHonestTelemetry(item);
 
   return (
 `${emoji}
@@ -510,9 +611,9 @@ Priority Disruption Score: ${item.priorityScore}/100
 🕒 *Time (UTC):* ${new Date(item.ingestedAt).toUTCString()}
 
 *FLIGHT IMPACT:*
-• ✈️ Delayed Flights: *~${item.estimatedDelayedFlights.toLocaleString()}*
-• ❌ Cancellations: *~${item.estimatedCancelledFlights.toLocaleString()}*
-• ⏳ Average Delay: *+${item.avgDelayMinutes} mins* (~${(item.avgDelayMinutes / 60).toFixed(1)} hrs)
+• ✈️ Delayed Flights: *${telemetry.delayedLabel}*
+• ❌ Cancellations: *${telemetry.cancelledLabel}*
+• ⏳ Average Delay: *${telemetry.avgDelayLabel}*
 
 *AFFECTED AIRSPACE & HUBS:*
 • Airports: ${item.impactedAirports.join(', ')}
@@ -548,6 +649,7 @@ let activePollPromise: Promise<unknown> | null = null;
 let lastSuccessfulPollAt: string | null = null;
 let lastScanAttemptAt: string | null = null;
 let lastPollError: string | null = null;
+let lastDegradedFeeds: string[] = [];
 
 function isScanCancelled(signal?: AbortSignal, expectedGeneration?: number): boolean {
   if (signal?.aborted) return true;
@@ -1097,6 +1199,17 @@ function extractIataCodesFromText(text: string): string[] {
       if (!found.includes(hub)) found.push(hub);
     }
   }
+  if (
+    lower.includes('japan') ||
+    lower.includes('honshu') ||
+    lower.includes('tokyo') ||
+    lower.includes('kyushu') ||
+    lower.includes('hokkaido')
+  ) {
+    for (const hub of ['HND', 'NRT', 'SDJ']) {
+      if (!found.includes(hub)) found.push(hub);
+    }
+  }
   return found.slice(0, 6);
 }
 
@@ -1407,9 +1520,9 @@ function evaluateWithHeuristics(
     return {
       priorityScore: 16,
       severity: 'LOW',
-      estimatedDelayedFlights: 1,
+      estimatedDelayedFlights: 0,
       estimatedCancelledFlights: 0,
-      avgDelayMinutes: 15,
+      avgDelayMinutes: 0,
       impactedAirports: extractIataCodesFromText(combined).slice(0, 1),
       impactedFIRs: ['Local Station Ramp'],
       primaryCorridors: ['Local Ramp Feeder'],
@@ -1419,6 +1532,9 @@ function evaluateWithHeuristics(
   }
 
   const extractedHubs = extractIataCodesFromText(combined);
+  const reportedCounts = extractReportedFlightCounts(combined);
+  const reportedDelayed = reportedCounts.delayed ?? 0;
+  const reportedCancelled = reportedCounts.cancelled ?? 0;
 
   // 3. Earthquakes / Tsunamis (strictly mapped to actual region)
   if (
@@ -1437,8 +1553,8 @@ function evaluateWithHeuristics(
       return {
         priorityScore: 22,
         severity: 'LOW',
-        estimatedDelayedFlights: 0,
-        estimatedCancelledFlights: 0,
+        estimatedDelayedFlights: reportedDelayed,
+        estimatedCancelledFlights: reportedCancelled,
         avgDelayMinutes: 0,
         impactedAirports: [],
         impactedFIRs: region.firs,
@@ -1453,9 +1569,9 @@ function evaluateWithHeuristics(
     return {
       priorityScore: isMajor ? 92 : isStrong ? 76 : 56,
       severity: isMajor ? 'CRITICAL' : isStrong ? 'HIGH' : 'MEDIUM',
-      estimatedDelayedFlights: isMajor ? 1200 : isStrong ? 380 : 95,
-      estimatedCancelledFlights: isMajor ? 280 : isStrong ? 65 : 12,
-      avgDelayMinutes: isMajor ? 165 : isStrong ? 85 : 35,
+      estimatedDelayedFlights: reportedDelayed,
+      estimatedCancelledFlights: reportedCancelled,
+      avgDelayMinutes: 0,
       impactedAirports: airports,
       impactedFIRs: region.firs,
       primaryCorridors: region.corridors,
@@ -1477,9 +1593,9 @@ function evaluateWithHeuristics(
     return {
       priorityScore: 90,
       severity: 'CRITICAL',
-      estimatedDelayedFlights: 950,
-      estimatedCancelledFlights: 220,
-      avgDelayMinutes: 180,
+      estimatedDelayedFlights: reportedDelayed,
+      estimatedCancelledFlights: reportedCancelled,
+      avgDelayMinutes: 0,
       impactedAirports: airports.length > 0 ? airports : ['KEF', 'LHR', 'AMS'],
       impactedFIRs: ['VAAC Advisory Airspace', 'Oceanic Tracks'],
       primaryCorridors: ['Affected Volcanic Ash Avoidance Corridors'],
@@ -1541,9 +1657,9 @@ function evaluateWithHeuristics(
     return {
       priorityScore: isNationwideGroundStop ? 98 : 90,
       severity: 'CRITICAL',
-      estimatedDelayedFlights: isNationwideGroundStop ? 8500 : isAtcCommsOrItOutage ? 2400 : 720,
-      estimatedCancelledFlights: isNationwideGroundStop ? 1450 : isAtcCommsOrItOutage ? 480 : 185,
-      avgDelayMinutes: isNationwideGroundStop ? 185 : 145,
+      estimatedDelayedFlights: reportedDelayed,
+      estimatedCancelledFlights: reportedCancelled,
+      avgDelayMinutes: 0,
       impactedAirports: airports,
       impactedFIRs: isNationwideGroundStop
         ? ['FAA National Airspace System (All CONUS ARTCCs)']
@@ -1574,15 +1690,15 @@ function evaluateWithHeuristics(
     fullText.includes('atcscc')
   ) {
     const avgMatch = combined.match(/avg[:\s]+(\d+)\s*min/i);
-    const avgMin = avgMatch ? parseInt(avgMatch[1], 10) : fullText.includes('ground stop') ? 65 : 40;
+    const avgMin = avgMatch ? parseInt(avgMatch[1], 10) : 0;
     const airports = extractedHubs.length > 0 ? extractedHubs : ['ORD'];
     const isStop = fullText.includes('ground stop');
     const isHigh = isStop || avgMin >= 45;
     return {
       priorityScore: isStop ? 78 : avgMin >= 45 ? 68 : 54,
       severity: isHigh ? 'HIGH' : 'MEDIUM',
-      estimatedDelayedFlights: isStop ? 280 : Math.max(80, Math.round(avgMin * 3.5)),
-      estimatedCancelledFlights: isStop ? 45 : Math.round(avgMin * 0.3),
+      estimatedDelayedFlights: reportedDelayed,
+      estimatedCancelledFlights: reportedCancelled,
       avgDelayMinutes: avgMin,
       impactedAirports: airports,
       impactedFIRs: ['FAA ATCSCC National Airspace'],
@@ -1616,9 +1732,9 @@ function evaluateWithHeuristics(
     return {
       priorityScore: isExtreme ? 86 : 70,
       severity: isExtreme ? 'CRITICAL' : 'HIGH',
-      estimatedDelayedFlights: isExtreme ? 920 : 310,
-      estimatedCancelledFlights: isExtreme ? 340 : 85,
-      avgDelayMinutes: isExtreme ? 160 : 75,
+      estimatedDelayedFlights: reportedDelayed,
+      estimatedCancelledFlights: reportedCancelled,
+      avgDelayMinutes: 0,
       impactedAirports: airports,
       impactedFIRs: ['Affected Regional Weather FIR'],
       primaryCorridors: ['Affected Regional Trunk Routes'],
@@ -1641,9 +1757,9 @@ function evaluateWithHeuristics(
     return {
       priorityScore: isFleet ? 78 : 66,
       severity: 'HIGH',
-      estimatedDelayedFlights: isFleet ? 450 : 240,
-      estimatedCancelledFlights: isFleet ? 120 : 65,
-      avgDelayMinutes: isFleet ? 95 : 70,
+      estimatedDelayedFlights: reportedDelayed,
+      estimatedCancelledFlights: reportedCancelled,
+      avgDelayMinutes: 0,
       impactedAirports: airports,
       impactedFIRs: ['Airline Operations Control'],
       primaryCorridors: ['Impacted Carrier Network'],
@@ -1658,9 +1774,9 @@ function evaluateWithHeuristics(
   return {
     priorityScore: 32,
     severity: 'LOW',
-    estimatedDelayedFlights: 15,
-    estimatedCancelledFlights: 0,
-    avgDelayMinutes: 20,
+    estimatedDelayedFlights: reportedDelayed,
+    estimatedCancelledFlights: reportedCancelled,
+    avgDelayMinutes: 0,
     impactedAirports: extractedHubs,
     impactedFIRs: ['Regional Advisory'],
     primaryCorridors: ['Regional Corridor'],
@@ -1861,17 +1977,39 @@ Respond ONLY with valid JSON:
       severity: evaluation.severity,
       estimatedDelayedFlights: evaluation.estimatedDelayedFlights,
       estimatedCancelledFlights: evaluation.estimatedCancelledFlights,
+      avgDelayMinutes: evaluation.avgDelayMinutes,
       impactedAirports: evaluation.impactedAirports,
       impactedFIRs: evaluation.impactedFIRs,
+      verificationStatus: options?.verificationStatus,
+      verifiedBy: options?.verifiedBy,
     },
     daemonConfig
   );
 
-  // If explicit override specified a severity (e.g. FAA Delay = MEDIUM/HIGH), honor min cap without inflating PR noise
+  // If explicit override specified a severity (e.g. FAA Delay = MEDIUM/HIGH), honor override while still enforcing configured minSeverity threshold
+  const minSevRank: Record<AlertSeverity, number> = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
+  const configuredMinRank = minSevRank[daemonConfig.minSeverity || 'HIGH'];
   const effectiveSeverity =
     options?.overrideEval?.severity && filterDecision.allowBroadcast
       ? options.overrideEval.severity
       : filterDecision.severity;
+
+  const isSingleSourceUnverifiedRumor =
+    sourceCategory === 'NEWS_WIRE' &&
+    !options?.isManualEntry &&
+    (!options?.verificationStatus || options.verificationStatus === 'MANUAL_UNVERIFIED') &&
+    (!options?.verifiedBy || options.verifiedBy.length < 2);
+
+  const passesEffectiveMinSeverity =
+    minSevRank[effectiveSeverity] >= configuredMinRank && effectiveSeverity !== 'LOW';
+
+  const allowBroadcast =
+    filterDecision.allowBroadcast && !isSingleSourceUnverifiedRumor && passesEffectiveMinSeverity;
+  const finalBaseReason = isSingleSourceUnverifiedRumor
+    ? 'HELD FOR VERIFICATION: Single-source unverified news report cannot publish to the operations wallboard without multi-source or official confirmation.'
+    : !passesEffectiveMinSeverity && filterDecision.allowBroadcast
+    ? `SUPPRESSED: Effective severity ${effectiveSeverity} is below configured minimum (${daemonConfig.minSeverity || 'HIGH'}).`
+    : filterDecision.reason;
 
   const itemId = `WIRE-2026-${effectiveSeverity.slice(0, 4)}-${Math.floor(1000 + Math.random() * 9000)}`;
 
@@ -1879,12 +2017,22 @@ Respond ONLY with valid JSON:
   const fingerprint = getIncidentFingerprint(headline, sourceCategory, options?.sourceFeedKey);
   const existingIncident = trackedIncidents.get(fingerprint);
   const isSeverityChanged = !existingIncident || existingIncident.lastSeverity !== effectiveSeverity;
-  const isDuplicateDropped = daemonConfig.dedupEnabled && !isSeverityChanged && filterDecision.allowBroadcast;
+  const isDuplicateDropped = daemonConfig.dedupEnabled && !isSeverityChanged && allowBroadcast;
 
   const finalFilterReason = isDuplicateDropped
     ? `SUPPRESSED (DEDUPLICATED): Incident "${fingerprint}" already tracked at ${effectiveSeverity} severity with no change.`
-    : filterDecision.reason;
+    : finalBaseReason;
 
+  const inferredTelemetrySource: IngestedNewsItem['telemetrySource'] =
+    options?.telemetrySource ||
+    ((evaluation.estimatedDelayedFlights > 0 || evaluation.estimatedCancelledFlights > 0) &&
+    !options?.isManualEntry
+      ? 'HEADLINE_REPORTED'
+      : options?.isManualEntry
+      ? 'MANUAL_UNVERIFIED'
+      : 'ESTIMATED');
+
+  const nowIso = new Date().toISOString();
   const item: IngestedNewsItem = {
     id: itemId,
     headline,
@@ -1892,12 +2040,20 @@ Respond ONLY with valid JSON:
     source,
     sourceCategory,
     sourceFeedKey: options?.sourceFeedKey,
-    publishedAt: options?.publishedAt || new Date().toISOString(),
-    ingestedAt: new Date().toISOString(),
+    corroboratingFeedKeys: options?.sourceFeedKey ? [options.sourceFeedKey] : undefined,
+    consecutiveMissedPolls: 0,
+    lastVerifiedAt:
+      options?.verificationStatus === 'OFFICIAL_PRIMARY' ||
+      options?.verificationStatus === 'CROSS_VERIFIED' ||
+      options?.verificationStatus === 'MULTI_WIRE_CONFIRMED'
+        ? nowIso
+        : undefined,
+    publishedAt: options?.publishedAt || nowIso,
+    ingestedAt: nowIso,
     evaluated: true,
     priorityScore: filterDecision.priorityScore,
     severity: effectiveSeverity,
-    isFilteredOut: !filterDecision.allowBroadcast,
+    isFilteredOut: !allowBroadcast,
     filterReason: finalFilterReason,
     estimatedDelayedFlights: evaluation.estimatedDelayedFlights,
     estimatedCancelledFlights: evaluation.estimatedCancelledFlights,
@@ -1916,7 +2072,7 @@ Respond ONLY with valid JSON:
     isManualEntry: options?.isManualEntry ?? false,
     verificationStatus: options?.verificationStatus,
     verifiedBy: options?.verifiedBy,
-    telemetrySource: options?.telemetrySource || 'ESTIMATED',
+    telemetrySource: inferredTelemetrySource,
     teamsDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
     whatsAppDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
     emailDispatch: { dispatched: false, delivered: false, status: 'NOT_CONFIGURED' },
@@ -1999,6 +2155,7 @@ interface RecoverySignal {
 
 interface LiveFeedScanResult {
   polledSources: Set<string>;
+  failedSources: Set<string>;
   activeFeedKeys: Set<string>;
   recoverySignals: RecoverySignal[];
   candidates: LiveFeedCandidate[];
@@ -2166,6 +2323,7 @@ function decodeXmlEntities(str: string): string {
 async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: number): Promise<LiveFeedScanResult> {
   throwIfScanCancelled(parentSignal, generation, 'pollLiveAviationFeeds entry');
   const polledSources = new Set<string>();
+  const failedSources = new Set<string>();
   const activeFeedKeys = new Set<string>();
   const recoverySignals: RecoverySignal[] = [];
   const candidates: LiveFeedCandidate[] = [];
@@ -2193,7 +2351,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
         const reason = inner.match(/<Reason>(.*?)<\/Reason>/i)?.[1]?.trim() || 'Traffic Management Ground Stop';
         const endTime = inner.match(/<End_Time>(.*?)<\/End_Time>/i)?.[1]?.trim() || '';
         if (arpt) {
-          const isNational = /national|nationwide|communication|outage|system/i.test(reason);
+          const isNational =
+            /national\s*stop|nationwide|all\s*conus|notam\s+system|faa\s+system\s+outage|telecom(?:munications)?\s+outage/i.test(
+              reason
+            );
           const key = isNational ? 'FAA_NAS:NATIONAL_STOP' : `FAA_NAS:GS:${arpt}`;
           activeFeedKeys.add(key);
           candidates.push({
@@ -2208,9 +2369,9 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
             overrideEval: {
               severity: isNational ? 'CRITICAL' : 'HIGH',
               priorityScore: isNational ? 96 : 78,
-              estimatedDelayedFlights: isNational ? 6500 : 260,
-              estimatedCancelledFlights: isNational ? 950 : 35,
-              avgDelayMinutes: isNational ? 165 : 65,
+              estimatedDelayedFlights: 0,
+              estimatedCancelledFlights: 0,
+              avgDelayMinutes: 0,
               impactedAirports: isNational
                 ? ['ATL', 'ORD', 'JFK', 'EWR', 'LAX', 'DFW', 'DEN', 'SFO', 'MIA', 'BOS']
                 : [arpt],
@@ -2248,8 +2409,8 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
             overrideEval: {
               severity: isCritical ? 'CRITICAL' : isHigh ? 'HIGH' : 'MEDIUM',
               priorityScore: isCritical ? 84 : isHigh ? 68 : 54,
-              estimatedDelayedFlights: Math.max(75, Math.round(avgMins * 3.8)),
-              estimatedCancelledFlights: Math.round(avgMins * 0.35),
+              estimatedDelayedFlights: 0,
+              estimatedCancelledFlights: 0,
               avgDelayMinutes: avgMins,
               impactedAirports: [arpt],
               impactedFIRs: ['FAA ATCSCC National Airspace'],
@@ -2295,8 +2456,8 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
             overrideEval: {
               severity: isCritical ? 'CRITICAL' : 'HIGH',
               priorityScore: isNationalStop ? 97 : isCritical ? 86 : 70,
-              estimatedDelayedFlights: isNationalStop ? 7500 : Math.max(160, Math.round(avgMins * 4.2)),
-              estimatedCancelledFlights: isNationalStop ? 1200 : Math.round(avgMins * 0.45),
+              estimatedDelayedFlights: 0,
+              estimatedCancelledFlights: 0,
               avgDelayMinutes: avgMins,
               impactedAirports: isNationalStop
                 ? Array.from(new Set([arpt, 'ATL', 'ORD', 'JFK', 'EWR', 'LAX', 'DFW', 'DEN', 'SFO', 'MIA']))
@@ -2357,9 +2518,9 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
             overrideEval: {
               severity: isDiversionCap ? 'HIGH' : 'CRITICAL',
               priorityScore: isDiversionCap ? 72 : 88,
-              estimatedDelayedFlights: isDiversionCap ? 190 : 420,
-              estimatedCancelledFlights: isDiversionCap ? 25 : 110,
-              avgDelayMinutes: isDiversionCap ? 65 : 120,
+              estimatedDelayedFlights: 0,
+              estimatedCancelledFlights: 0,
+              avgDelayMinutes: 0,
               impactedAirports: [arpt],
               impactedFIRs: ['FAA ATCSCC National Airspace'],
               primaryCorridors: ['North America Trunk Network'],
@@ -2371,9 +2532,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           });
         }
       }
+    } else if (faaRes.status >= 500) {
+      failedSources.add('FAA_NAS');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'FAA feed');
+    failedSources.add('FAA_NAS');
     logErrorOnce('FAA_FEED_ERROR', `FAA feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-FAA feed');
@@ -2427,9 +2591,9 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
             overrideEval: {
               severity: isExtreme ? 'CRITICAL' : 'HIGH',
               priorityScore: isExtreme ? 86 : 68,
-              estimatedDelayedFlights: isExtreme ? 650 : 210,
-              estimatedCancelledFlights: isExtreme ? 240 : 40,
-              avgDelayMinutes: isExtreme ? 135 : 60,
+              estimatedDelayedFlights: 0,
+              estimatedCancelledFlights: 0,
+              avgDelayMinutes: 0,
               impactedAirports: ['HKG'],
               impactedFIRs: ['VHHK Hong Kong FIR'],
               primaryCorridors: ['Pearl River Delta / South China Sea'],
@@ -2439,9 +2603,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           });
         }
       }
+    } else if (hkoRes.status >= 500) {
+      failedSources.add('HKO_WARNINGS');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'HKO feed');
+    failedSources.add('HKO_WARNINGS');
     logErrorOnce('HKO_FEED_ERROR', `HKO feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-HKO feed');
@@ -2466,6 +2633,7 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
         polledSources.add(nhc.keyPrefix);
         const xml = await nhcRes.text();
         const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
+        let basinCount = 0;
         for (const item of items) {
           const title = item[1].match(/<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/title>/i)?.[1]?.trim() || '';
           const desc = item[1].match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i)?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || '';
@@ -2489,12 +2657,16 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
               sourceCategory: 'METEOROLOGY',
               skipGemini: true,
             });
-            break;
+            basinCount++;
+            if (basinCount >= 5) break;
           }
         }
+      } else if (nhcRes.status >= 500) {
+        failedSources.add(nhc.keyPrefix);
       }
     } catch (err: unknown) {
       if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'NHC feed');
+      failedSources.add(nhc.keyPrefix);
       logErrorOnce('NOAA_NHC_FEED_ERROR', `NOAA NHC feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -2542,6 +2714,11 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
         const category: IngestedNewsItem['sourceCategory'] =
           eventType === 'VO' ? 'VOLCANO_VAAC' : eventType === 'EQ' || eventType === 'TS' ? 'EARTHQUAKE_SEISMIC' : 'METEOROLOGY';
 
+        const gdacsSeismicRegion =
+          category === 'EARTHQUAKE_SEISMIC'
+            ? mapSeismicRegionToHubs(`${title} ${desc}`)
+            : null;
+
         candidates.push({
           sourceFeedKey: key,
           headline: `GDACS ${alertLevel} Alert: ${title}`,
@@ -2550,13 +2727,25 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           sourceCategory: category,
           skipGemini: true,
           publishedAt: !Number.isNaN(pubMs) ? new Date(pubMs).toISOString() : undefined,
+          ...(gdacsSeismicRegion && gdacsSeismicRegion.airports.length > 0
+            ? {
+                overrideEval: {
+                  impactedAirports: gdacsSeismicRegion.airports,
+                  impactedFIRs: gdacsSeismicRegion.firs,
+                  primaryCorridors: gdacsSeismicRegion.corridors,
+                },
+              }
+            : {}),
         });
 
         if (candidates.filter((c) => c.sourceFeedKey.startsWith('GDACS:')).length >= 3) break;
       }
+    } else if (gdacsRes.status >= 500) {
+      failedSources.add('GDACS');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'GDACS feed');
+    failedSources.add('GDACS');
     logErrorOnce('GDACS_FEED_ERROR', `GDACS live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-GDACS feed');
@@ -2622,9 +2811,9 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           overrideEval: {
             severity: isMajor ? 'CRITICAL' : isStrong ? 'HIGH' : 'MEDIUM',
             priorityScore: isMajor ? 92 : isStrong ? 74 : 56,
-            estimatedDelayedFlights: isMajor ? 1100 : isStrong ? 360 : 85,
-            estimatedCancelledFlights: isMajor ? 240 : isStrong ? 55 : 10,
-            avgDelayMinutes: isMajor ? 150 : isStrong ? 80 : 35,
+            estimatedDelayedFlights: 0,
+            estimatedCancelledFlights: 0,
+            avgDelayMinutes: 0,
             impactedAirports: region.airports,
             impactedFIRs: region.firs,
             primaryCorridors: region.corridors,
@@ -2633,9 +2822,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           },
         });
       }
+    } else if (usgsRes.status >= 500) {
+      failedSources.add('USGS');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'USGS feed');
+    failedSources.add('USGS');
     logErrorOnce('USGS_FEED_ERROR', `USGS feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-USGS feed');
@@ -2726,9 +2918,9 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           overrideEval: {
             severity: isExtreme ? 'CRITICAL' : 'HIGH',
             priorityScore: isExtreme ? 84 : 68,
-            estimatedDelayedFlights: isExtreme ? 420 : 180,
-            estimatedCancelledFlights: isExtreme ? 95 : 30,
-            avgDelayMinutes: isExtreme ? 95 : 55,
+            estimatedDelayedFlights: 0,
+            estimatedCancelledFlights: 0,
+            avgDelayMinutes: 0,
             impactedAirports: [matchedHub.hub],
             impactedFIRs: ['FAA US Hub Airspace'],
             primaryCorridors: ['US Domestic & Transatlantic'],
@@ -2739,9 +2931,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
         nwsCount++;
         if (nwsCount >= 2) break;
       }
+    } else if (nwsRes.status >= 500) {
+      failedSources.add('NWS_HUBS');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'NWS feed');
+    failedSources.add('NWS_HUBS');
     logErrorOnce('NWS_FEED_ERROR', `NWS live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-NWS feed');
@@ -2788,9 +2983,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           break;
         }
       }
+    } else if (jmaRes.status >= 500) {
+      failedSources.add('JMA_EQVOL');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'JMA feed');
+    failedSources.add('JMA_EQVOL');
     logErrorOnce('JMA_FEED_ERROR', `JMA live feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-JMA feed');
@@ -2836,9 +3034,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           }
         }
       }
+    } else if (deltaRes.status >= 500) {
+      failedSources.add('DELTA_WAIVER');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'Delta waiver feed');
+    failedSources.add('DELTA_WAIVER');
     logErrorOnce('DELTA_FEED_ERROR', `Delta waiver feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-Delta feed');
@@ -2861,9 +3062,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
         const words = clean.split(/[\s,(]+/).filter((w) => w.length >= 4);
         for (const w of words) activeVolcanoNames.add(w);
       }
+    } else if (smRes.status >= 500) {
+      failedSources.add('VOLCANO_SMITHSONIAN');
     }
   } catch {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'Smithsonian feed');
+    failedSources.add('VOLCANO_SMITHSONIAN');
   }
   throwIfScanCancelled(parentSignal, generation, 'post-Smithsonian feed');
 
@@ -2952,7 +3156,7 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
             priorityScore: haz === 'VA' ? (crossVerifiedVolcano ? 86 : 78) : 84,
             estimatedDelayedFlights: 0,
             estimatedCancelledFlights: 0,
-            avgDelayMinutes: haz === 'VA' ? 75 : 110,
+            avgDelayMinutes: 0,
             impactedAirports: hubs,
             impactedFIRs: [s.firName || `${fir} FIR`],
             primaryCorridors: ['Asia-Pacific / Oceanic Volcanic Avoidance Corridors'],
@@ -2962,9 +3166,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
         });
         if (seenSigmetKeys.size >= 3) break;
       }
+    } else if (isigRes.status >= 500) {
+      failedSources.add('ISIGMET_VAAC');
     }
   } catch (err: unknown) {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'ISIGMET feed');
+    failedSources.add('ISIGMET_VAAC');
     logErrorOnce('ISIGMET_FEED_ERROR', `ICAO SIGMET feed fetch notice: ${err instanceof Error ? err.message : String(err)}`);
   }
   throwIfScanCancelled(parentSignal, generation, 'post-ISIGMET feed');
@@ -2999,9 +3206,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           verifiedBy: ['IATA Operational Pressroom'],
         });
       }
+    } else if (iataRes.status >= 500) {
+      failedSources.add('IATA_ALERTS');
     }
   } catch {
     if (isScanCancelled(parentSignal, generation)) throwIfScanCancelled(parentSignal, generation, 'IATA feed');
+    failedSources.add('IATA_ALERTS');
   }
   throwIfScanCancelled(parentSignal, generation, 'post-IATA feed');
 
@@ -3072,7 +3282,10 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
           signal: composeAbortSignal(6000, parentSignal),
         });
         throwIfScanCancelled(parentSignal, generation, `wire post-fetch ${nw.queryKey}`);
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (res.status >= 500) failedSources.add(nw.feedPrefix);
+          return;
+        }
         polledSources.add(nw.feedPrefix);
         const xml = await res.text();
         throwIfScanCancelled(parentSignal, generation, `wire post-text ${nw.queryKey}`);
@@ -3205,7 +3418,11 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
             lower.includes('across the country');
 
           const isLaborStrikeOrShutdown =
-            isStrikeQuery ||
+            (isStrikeQuery &&
+              (lower.includes('strike') ||
+                lower.includes('walkout') ||
+                lower.includes('union') ||
+                lower.includes('industrial action'))) ||
             lower.includes('national strike') ||
             lower.includes('airport strike') ||
             lower.includes('airline strike') ||
@@ -3402,6 +3619,7 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
         if (isScanCancelled(parentSignal, generation)) {
           return;
         }
+        failedSources.add(nw.feedPrefix);
         logErrorOnce(`${nw.feedPrefix}_ERR`, `Aviation wire fetch notice: ${err instanceof Error ? err.message : String(err)}`);
       }
     })
@@ -3429,8 +3647,16 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
       wire.clusterKey === 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP' &&
       Array.from(activeFeedKeys).some((k) => k.startsWith('FAA_NAS:NATIONAL_STOP'));
 
+    const wireHubs = new Set(wire.airportsHint || extractIataCodesFromText(wire.title));
+    const corroboratingOfficial = candidates.find((c) => {
+      if (c.sourceFeedKey.startsWith('NEWS_WIRE:') || c.sourceFeedKey.startsWith('PSS_IT_WIRE:')) return false;
+      const officialHubs = c.overrideEval?.impactedAirports || extractIataCodesFromText(`${c.headline} ${c.summary}`);
+      return officialHubs.some((h) => wireHubs.has(h));
+    });
+
     const isCrossVerifiedByOutlets = wire.publishers.size >= 2;
-    if (!isCrossVerifiedByOutlets && !corroboratesFaaNational) {
+    const isCrossVerifiedByOfficial = Boolean(corroboratesFaaNational || corroboratingOfficial);
+    if (!isCrossVerifiedByOutlets && !isCrossVerifiedByOfficial) {
       // Drop single-source unverified news rumors!
       continue;
     }
@@ -3446,7 +3672,7 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
     candidates.push({
       sourceFeedKey: wire.clusterKey,
       headline: `${wire.title}${pssNote}`,
-      summary: `Cross-verified across ${wire.publishers.size} independent source${wire.publishers.size > 1 ? 's' : ''} (${outletsList})${corroboratesFaaNational ? ' + Official FAA ATCSCC Telemetry' : ''}. Operational hub delays, check-in/DCS status, and cancellation volume continuously reconciled against FlightAware.`,
+      summary: `Cross-verified across ${wire.publishers.size} independent source${wire.publishers.size > 1 ? 's' : ''} (${outletsList})${corroboratesFaaNational ? ' + Official FAA ATCSCC Telemetry' : corroboratingOfficial ? ` + ${corroboratingOfficial.source}` : ''}. Operational hub delays, check-in/DCS status, and cancellation volume continuously reconciled against FlightAware.`,
       source:
         wire.feedPrefix === 'PSS_IT_WIRE'
           ? `Airline PSS / IT Monitor (${outletsList})`
@@ -3454,8 +3680,12 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
       sourceCategory: wire.category,
       skipGemini: true,
       publishedAt: new Date(wire.pubMs).toISOString(),
-      verificationStatus: corroboratesFaaNational ? 'CROSS_VERIFIED' : 'MULTI_WIRE_CONFIRMED',
-      verifiedBy: corroboratesFaaNational ? ['FAA ATCSCC Official XML', ...outlets] : outlets,
+      verificationStatus: isCrossVerifiedByOfficial ? 'CROSS_VERIFIED' : 'MULTI_WIRE_CONFIRMED',
+      verifiedBy: corroboratesFaaNational
+        ? ['FAA ATCSCC Official XML', ...outlets]
+        : corroboratingOfficial
+        ? [corroboratingOfficial.source, ...outlets]
+        : outlets,
       overrideEval: wire.airportsHint
         ? wire.feedPrefix === 'PSS_IT_WIRE'
           ? {
@@ -3473,7 +3703,7 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
                 impactedAirports: wire.airportsHint,
                 severity: wire.isStrikeShutdown ? 'CRITICAL' : 'HIGH',
                 priorityScore: wire.isStrikeShutdown ? 91 : 80,
-                avgDelayMinutes: wire.isStrikeShutdown ? 180 : 95,
+                avgDelayMinutes: 0,
                 impactedFIRs: [wire.firHint || 'Regional ATC / Airport Operations FIR'],
                 primaryCorridors: [wire.corridorHint || 'Regional & International Commercial Corridors'],
                 recommendedAction: `Rebook/reroute passengers away from ${wire.airportsHint.join(', ')} due to industrial strike action; monitor Eurocontrol/ANSP NOTAMs and carrier travel waivers.`,
@@ -3493,10 +3723,122 @@ async function pollLiveAviationFeeds(parentSignal?: AbortSignal, generation?: nu
     });
   }
 
-  return { polledSources, activeFeedKeys, recoverySignals, candidates };
+  return { polledSources, failedSources, activeFeedKeys, recoverySignals, candidates };
 }
 
-// Tracked background polling, FlightAware Telemetry Cross-Verification, & Auto-Disappear on Normalization
+function getSourceAuthorityRank(sourceFeedKey?: string): number {
+  if (!sourceFeedKey) return 5;
+  if (
+    sourceFeedKey.startsWith('FAA_NAS:') ||
+    sourceFeedKey.startsWith('USGS:') ||
+    sourceFeedKey.startsWith('ISIGMET_VAAC:') ||
+    sourceFeedKey.startsWith('HKO_WARNINGS:') ||
+    sourceFeedKey.startsWith('NOAA_NHC_') ||
+    sourceFeedKey.startsWith('NWS_HUBS:') ||
+    sourceFeedKey.startsWith('JMA_EQVOL:') ||
+    sourceFeedKey.startsWith('IATA_ALERTS:')
+  ) {
+    return 1;
+  }
+  if (sourceFeedKey.startsWith('GDACS:') || sourceFeedKey.startsWith('DELTA_WAIVER:')) {
+    return 2;
+  }
+  if (sourceFeedKey.startsWith('PSS_IT_WIRE:')) {
+    return 3;
+  }
+  if (sourceFeedKey.startsWith('NEWS_WIRE:')) {
+    return 4;
+  }
+  return 5;
+}
+
+function getIncidentCorrelationKey(params: {
+  sourceFeedKey?: string;
+  sourceCategory: IngestedNewsItem['sourceCategory'];
+  headline: string;
+  impactedAirports: string[];
+}): string | null {
+  const key = params.sourceFeedKey || '';
+  const lower = params.headline.toLowerCase();
+  const hubs = Array.from(new Set(params.impactedAirports.map((a) => a.toUpperCase()))).sort();
+
+  // 1. US Nationwide Ground Stop
+  if (
+    key.startsWith('FAA_NAS:NATIONAL_STOP') ||
+    key === 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP'
+  ) {
+    return 'CORR:US_NATIONAL_STOP';
+  }
+
+  // 2. Same-region Seismic / Tsunami
+  if (
+    params.sourceCategory === 'EARTHQUAKE_SEISMIC' ||
+    key.startsWith('USGS:') ||
+    key.startsWith('GDACS:EQ:') ||
+    key.startsWith('GDACS:TS:')
+  ) {
+    const hubTag = hubs.length > 0 ? hubs.slice(0, 4).join('_') : 'GLOBAL_SEISMIC';
+    return `CORR:SEISMIC:${hubTag}`;
+  }
+
+  // 3. Same-hazard Volcanic Ash
+  if (
+    params.sourceCategory === 'VOLCANO_VAAC' ||
+    key.startsWith('ISIGMET_VAAC:VA:') ||
+    key.startsWith('GDACS:VO:') ||
+    key.startsWith('NEWS_WIRE:ASH_')
+  ) {
+    const hubTag = hubs.length > 0 ? hubs.slice(0, 4).join('_') : 'GLOBAL_VAAC';
+    return `CORR:VOLCANO:${hubTag}`;
+  }
+
+  // 4. Named Tropical Cyclone / Storm
+  if (
+    params.sourceCategory === 'METEOROLOGY' &&
+    (key.startsWith('HKO_WARNINGS:') ||
+      key.startsWith('GDACS:TC:') ||
+      key.startsWith('NOAA_NHC_') ||
+      key.startsWith('ISIGMET_VAAC:TC:') ||
+      lower.includes('hurricane') ||
+      lower.includes('typhoon') ||
+      lower.includes('cyclone'))
+  ) {
+    const stormNameMatch = params.headline.match(
+      /\b(?:hurricane|typhoon|super typhoon|tropical storm|cyclone)\s+([a-z]{3,16})/i
+    );
+    const stormTag = stormNameMatch
+      ? stormNameMatch[1].toUpperCase()
+      : hubs.length > 0
+      ? hubs.slice(0, 3).join('_')
+      : null;
+    if (stormTag && !['WARNING', 'SIGNAL', 'SIGMET', 'ALERT', 'BULLETIN', 'SYSTEM'].includes(stormTag)) {
+      return `CORR:CYCLONE:${stormTag}`;
+    }
+    if (hubs.length > 0) {
+      return `CORR:CYCLONE_HUB:${hubs.slice(0, 3).join('_')}`;
+    }
+  }
+
+  // 5. Same-hub Ground Stop / Airport Closure across FAA + News Wire
+  if (
+    key.startsWith('FAA_NAS:GS:') ||
+    key.startsWith('FAA_NAS:CLSD:') ||
+    (key.startsWith('NEWS_WIRE:') &&
+      (lower.includes('ground stop') ||
+        lower.includes('airport closed') ||
+        lower.includes('airport closure') ||
+        lower.includes('flights grounded') ||
+        lower.includes('air traffic control')))
+  ) {
+    if (hubs.length === 1) {
+      return `CORR:HUB_OPS:${hubs[0]}`;
+    }
+  }
+
+  return null;
+}
+
+// Tracked background polling, FlightAware Telemetry Cross-Verification, & Non-Destructive Auto-Resolution
 
 async function processLiveFeedScan(
   signal?: AbortSignal,
@@ -3510,6 +3852,7 @@ async function processLiveFeedScan(
   updatedCount: number;
   autoResolvedCount: number;
   scannedSources: string[];
+  degradedFeeds?: string[];
 }> {
   const generation = context?.generation ?? scanGeneration;
   const outboundRequestFn = context?.outboundRequestFn ?? safeOutboundHttpsRequest;
@@ -3528,10 +3871,114 @@ async function processLiveFeedScan(
   const globalFa = hasAnyCandidates ? await fetchFlightAwareStats('GLOBAL', signal, generation) : null;
   throwIfScanCancelled(signal, generation, 'after global FlightAware');
 
+  // Pre-correlate same-scan candidates referring to the same real-world event into one incident
+  interface PreparedCandidate {
+    candidate: LiveFeedCandidate;
+    baseEval: NewsEvaluationResult;
+    correlationKey: string | null;
+    corroboratingKeys: Set<string>;
+    authorityRank: number;
+  }
+
+  const preparedList: PreparedCandidate[] = scan.candidates
+    .map((candidate) => {
+      const baseEval = evaluateWithHeuristics(candidate.headline, candidate.summary, candidate.sourceCategory);
+      const mergedAirports = candidate.overrideEval?.impactedAirports || baseEval.impactedAirports;
+      const correlationKey = getIncidentCorrelationKey({
+        sourceFeedKey: candidate.sourceFeedKey,
+        sourceCategory: candidate.sourceCategory,
+        headline: candidate.headline,
+        impactedAirports: mergedAirports,
+      });
+      const corroboratingKeys = new Set<string>([
+        candidate.sourceFeedKey,
+        ...(candidate.corroboratingKeys || []),
+      ]);
+      return {
+        candidate,
+        baseEval,
+        correlationKey,
+        corroboratingKeys,
+        authorityRank: getSourceAuthorityRank(candidate.sourceFeedKey),
+      };
+    })
+    .sort((a, b) => a.authorityRank - b.authorityRank);
+
+  const severityOrderRank: Record<AlertSeverity, number> = {
+    LOW: 1,
+    MEDIUM: 2,
+    HIGH: 3,
+    CRITICAL: 4,
+  };
+
+  const correlatedGroups: PreparedCandidate[] = [];
+  const groupByCorrKey = new Map<string, PreparedCandidate>();
+
+  for (const entry of preparedList) {
+    if (!entry.correlationKey) {
+      correlatedGroups.push(entry);
+      continue;
+    }
+
+    const primary = groupByCorrKey.get(entry.correlationKey);
+    if (!primary) {
+      groupByCorrKey.set(entry.correlationKey, entry);
+      correlatedGroups.push(entry);
+      continue;
+    }
+
+    // Corroborate & merge secondary feed report into the primary incident card
+    for (const k of entry.corroboratingKeys) {
+      primary.corroboratingKeys.add(k);
+    }
+
+    const mergedVerifiedBy = new Set<string>([
+      ...(primary.candidate.verifiedBy || [primary.candidate.source]),
+      ...(entry.candidate.verifiedBy || [entry.candidate.source]),
+    ]);
+    primary.candidate.verifiedBy = Array.from(mergedVerifiedBy);
+
+    if (mergedVerifiedBy.size >= 2 || primary.corroboratingKeys.size >= 2) {
+      primary.candidate.verificationStatus = 'CROSS_VERIFIED';
+    }
+
+    const pAirports = primary.candidate.overrideEval?.impactedAirports || primary.baseEval.impactedAirports;
+    const eAirports = entry.candidate.overrideEval?.impactedAirports || entry.baseEval.impactedAirports;
+    const combinedAirports = Array.from(new Set([...pAirports, ...eAirports]));
+
+    const pSev = primary.candidate.overrideEval?.severity || primary.baseEval.severity;
+    const eSev = entry.candidate.overrideEval?.severity || entry.baseEval.severity;
+    const highestSeverity = severityOrderRank[eSev] > severityOrderRank[pSev] ? eSev : pSev;
+
+    const pScore = primary.candidate.overrideEval?.priorityScore ?? primary.baseEval.priorityScore;
+    const eScore = entry.candidate.overrideEval?.priorityScore ?? entry.baseEval.priorityScore;
+
+    primary.candidate.overrideEval = {
+      ...primary.baseEval,
+      ...(primary.candidate.overrideEval || {}),
+      impactedAirports: combinedAirports,
+      severity: highestSeverity,
+      priorityScore: Math.max(pScore, eScore),
+      estimatedDelayedFlights: Math.max(
+        primary.candidate.overrideEval?.estimatedDelayedFlights ?? 0,
+        entry.candidate.overrideEval?.estimatedDelayedFlights ?? 0
+      ),
+      estimatedCancelledFlights: Math.max(
+        primary.candidate.overrideEval?.estimatedCancelledFlights ?? 0,
+        entry.candidate.overrideEval?.estimatedCancelledFlights ?? 0
+      ),
+    };
+
+    if (!primary.candidate.summary.includes(entry.candidate.source)) {
+      primary.candidate.summary = `${primary.candidate.summary} Corroborated by ${entry.candidate.source}: ${entry.candidate.headline}.`;
+    }
+  }
+
   // Step 1: Cross-Verify + Enrich with Live FlightAware Numbers + Ingest/Update
-  for (const candidate of scan.candidates) {
+  for (const group of correlatedGroups) {
     throwIfScanCancelled(signal, generation, 'candidate loop');
-    const baseEval = evaluateWithHeuristics(candidate.headline, candidate.summary, candidate.sourceCategory);
+    const candidate = group.candidate;
+    const baseEval = group.baseEval;
     const mergedOverride: Partial<NewsEvaluationResult> = {
       ...baseEval,
       ...(candidate.overrideEval || {}),
@@ -3541,15 +3988,6 @@ async function processLiveFeedScan(
     let verificationStatus: IngestedNewsItem['verificationStatus'] =
       candidate.verificationStatus || 'OFFICIAL_PRIMARY';
     let telemetrySource: IngestedNewsItem['telemetrySource'] = 'ESTIMATED';
-
-    // Cross-verify USGS/ISIGMET with GDACS/JMA/Smithsonian where applicable
-    if (candidate.sourceFeedKey.startsWith('USGS:') && scan.polledSources.has('GDACS')) {
-      const hasGdacsEq = Array.from(scan.activeFeedKeys).some((k) => k.startsWith('GDACS:EQ:') || k.startsWith('GDACS:TS:'));
-      if (hasGdacsEq) {
-        verifiedSet.add('GDACS (UN/EC)');
-        verificationStatus = 'CROSS_VERIFIED';
-      }
-    }
 
     // Pull REAL observed FlightAware delay & cancellation numbers for impacted hubs or US/Global
     const isNationalUs =
@@ -3620,55 +4058,147 @@ async function processLiveFeedScan(
       }
     );
 
+    evaluated.corroboratingFeedKeys = Array.from(group.corroboratingKeys);
+
     throwIfScanCancelled(signal, generation, 'before candidate commit');
 
-    // Resolve active index at commit time so concurrent manual ingests cannot shift indices
-    const existingActiveIndex = newsItems.findIndex(
-      (n) => n.sourceFeedKey === candidate.sourceFeedKey && n.status === 'ACTIVE'
-    );
+    // Match existing active incident by feed key, corroborating key, or event correlation key
+    const allGroupKeys = group.corroboratingKeys;
+    const existingActiveIndex = newsItems.findIndex((n) => {
+      if (n.status !== 'ACTIVE') return false;
+      if (n.sourceFeedKey && allGroupKeys.has(n.sourceFeedKey)) return true;
+      if (n.corroboratingFeedKeys?.some((k) => allGroupKeys.has(k))) return true;
+      if (group.correlationKey && !n.isManualEntry) {
+        const existingCorrKey = getIncidentCorrelationKey({
+          sourceFeedKey: n.sourceFeedKey,
+          sourceCategory: n.sourceCategory,
+          headline: n.headline,
+          impactedAirports: n.impactedAirports || [],
+        });
+        if (existingCorrKey && existingCorrKey === group.correlationKey) return true;
+      }
+      return false;
+    });
 
     if (existingActiveIndex !== -1) {
       const existing = newsItems[existingActiveIndex];
+      const nowIso = new Date().toISOString();
+      const mergedCorrobKeys = Array.from(
+        new Set([...(existing.corroboratingFeedKeys || []), ...Array.from(allGroupKeys)])
+      );
+      const mergedVerified = Array.from(
+        new Set([...(existing.verifiedBy || []), ...(evaluated.verifiedBy || [])])
+      );
       const countsChanged =
         existing.estimatedDelayedFlights !== evaluated.estimatedDelayedFlights ||
         existing.estimatedCancelledFlights !== evaluated.estimatedCancelledFlights;
+      const newSourcesAdded =
+        mergedVerified.length > (existing.verifiedBy?.length || 0) ||
+        mergedCorrobKeys.length > (existing.corroboratingFeedKeys?.length || 0);
+      const airportsChanged =
+        evaluated.impactedAirports.some((ap) => !existing.impactedAirports.includes(ap));
 
-      if (existing.severity !== evaluated.severity && !evaluated.isFilteredOut) {
-        // Severity escalated or de-escalated
+      const effectiveVerificationStatus: IngestedNewsItem['verificationStatus'] =
+        existing.verificationStatus === 'CROSS_VERIFIED' ||
+        evaluated.verificationStatus === 'CROSS_VERIFIED' ||
+        mergedCorrobKeys.length >= 2
+          ? 'CROSS_VERIFIED'
+          : evaluated.verificationStatus || existing.verificationStatus;
+
+      if (existing.severity !== evaluated.severity) {
+        // Severity escalated OR de-escalated (including falling below High/Critical wallboard threshold)
         const updatedItem: IngestedNewsItem = {
           ...evaluated,
           id: existing.id,
+          sourceFeedKey: existing.sourceFeedKey || evaluated.sourceFeedKey,
+          corroboratingFeedKeys: mergedCorrobKeys,
+          verifiedBy: mergedVerified,
+          verificationStatus: effectiveVerificationStatus,
+          consecutiveMissedPolls: 0,
+          lastVerifiedAt: nowIso,
           previousSeverity: existing.severity,
           hasSeverityChanged: true,
           isDuplicateDropped: false,
+          createdBy: existing.createdBy,
+          createdByDisplayName: existing.createdByDisplayName,
+          createdByRole: existing.createdByRole,
+          updatedBy: 'system',
+          updatedByDisplayName: 'SkyAlert Automation',
+          updatedByRole: 'ADMIN',
+          updatedAt: nowIso,
+          auditHistory: [
+            ...(existing.auditHistory || []).slice(-49),
+            {
+              action: 'ALERT_UPDATED',
+              actorUsername: 'system',
+              actorDisplayName: 'SkyAlert Automation',
+              actorRole: 'ADMIN',
+              timestamp: nowIso,
+              details: `Automated severity transition: ${existing.severity} -> ${evaluated.severity} (${evaluated.filterReason})`,
+            },
+          ],
         };
         throwIfScanCancelled(signal, generation, 'before severity update commit');
         newsItems[existingActiveIndex] = updatedItem;
         commitTrackedIncident(updatedItem);
         updatedCount++;
         broadcastSSE('ITEM_UPDATED', { item: updatedItem, stats: calculateDaemonStats() });
-      } else if (countsChanged && !evaluated.isFilteredOut) {
-        // Silently refresh live FlightAware delay/cancellation telemetry without re-alerting
+      } else if (countsChanged || newSourcesAdded || airportsChanged) {
+        const mergedAirports = Array.from(
+          new Set([...existing.impactedAirports, ...evaluated.impactedAirports])
+        );
         const refreshed: IngestedNewsItem = {
           ...existing,
           estimatedDelayedFlights: evaluated.estimatedDelayedFlights,
           estimatedCancelledFlights: evaluated.estimatedCancelledFlights,
-          telemetrySource: evaluated.telemetrySource,
-          verifiedBy: evaluated.verifiedBy,
-          verificationStatus: evaluated.verificationStatus,
+          avgDelayMinutes: evaluated.avgDelayMinutes || existing.avgDelayMinutes,
+          telemetrySource:
+            evaluated.telemetrySource === 'FLIGHTAWARE_LIVE'
+              ? 'FLIGHTAWARE_LIVE'
+              : existing.telemetrySource === 'FLIGHTAWARE_LIVE'
+              ? 'FLIGHTAWARE_LIVE'
+              : evaluated.telemetrySource,
+          impactedAirports: mergedAirports,
+          corroboratingFeedKeys: mergedCorrobKeys,
+          verifiedBy: mergedVerified,
+          verificationStatus: effectiveVerificationStatus,
+          consecutiveMissedPolls: 0,
+          lastVerifiedAt: nowIso,
+          updatedBy: 'system',
+          updatedByDisplayName: 'SkyAlert Automation',
+          updatedByRole: 'ADMIN',
+          updatedAt: nowIso,
+          auditHistory: [
+            ...(existing.auditHistory || []).slice(-49),
+            {
+              action: 'ALERT_UPDATED',
+              actorUsername: 'system',
+              actorDisplayName: 'SkyAlert Automation',
+              actorRole: 'ADMIN',
+              timestamp: nowIso,
+              details: newSourcesAdded
+                ? `Corroborated by ${mergedVerified.join(', ')}`
+                : 'Updated verified delay/hub telemetry from live feeds',
+            },
+          ],
         };
         throwIfScanCancelled(signal, generation, 'before telemetry update commit');
         newsItems[existingActiveIndex] = refreshed;
         commitTrackedIncident(evaluated);
+        updatedCount++;
         broadcastSSE('ITEM_UPDATED', { item: refreshed, stats: calculateDaemonStats() });
       } else {
+        existing.consecutiveMissedPolls = 0;
+        existing.lastVerifiedAt = nowIso;
         commitTrackedIncident(evaluated);
       }
       continue;
     }
 
-    // Do not re-inject a static RSS story that already auto-disappeared unless a genuinely newer publish timestamp exists
-    const previouslyCleared = clearedIncidentHistory.get(candidate.sourceFeedKey);
+    // Do not re-inject a static RSS story that already auto-resolved unless a genuinely newer publish timestamp exists
+    const previouslyCleared = Array.from(allGroupKeys)
+      .map((k) => clearedIncidentHistory.get(k))
+      .find(Boolean);
     if (previouslyCleared) {
       const pubTime = candidate.publishedAt ? Date.parse(candidate.publishedAt) : 0;
       if (Number.isNaN(pubTime) || pubTime <= previouslyCleared.resolvedAtMs) {
@@ -3684,6 +4214,24 @@ async function processLiveFeedScan(
     );
     if (alreadyRecorded) continue;
 
+    evaluated.createdBy = 'system';
+    evaluated.createdByDisplayName = 'SkyAlert Automation';
+    evaluated.createdByRole = 'ADMIN';
+    evaluated.updatedBy = 'system';
+    evaluated.updatedByDisplayName = 'SkyAlert Automation';
+    evaluated.updatedByRole = 'ADMIN';
+    evaluated.updatedAt = evaluated.ingestedAt;
+    evaluated.auditHistory = [
+      {
+        action: 'ALERT_CREATED',
+        actorUsername: 'system',
+        actorDisplayName: 'SkyAlert Automation',
+        actorRole: 'ADMIN',
+        timestamp: evaluated.ingestedAt,
+        details: `Automatically detected (${evaluated.severity}) from ${evaluated.verifiedBy?.join(', ') || evaluated.source}`,
+      },
+    ];
+
     throwIfScanCancelled(signal, generation, 'before NEW_ITEM commit');
     newsItems.unshift(evaluated);
     commitTrackedIncident(evaluated);
@@ -3691,10 +4239,11 @@ async function processLiveFeedScan(
     broadcastSSE('NEW_ITEM', { item: evaluated, stats: calculateDaemonStats() });
   }
 
-  throwIfScanCancelled(signal, generation, 'before Step 2 auto-clear');
+  throwIfScanCancelled(signal, generation, 'before Step 2 auto-resolve');
 
-  // Step 2: AUTOMATICALLY REMOVE notifications when severity returns to NORMAL (no manual marking needed)
+  // Step 2: NON-DESTRUCTIVE AUTOMATIC LIFECYCLE RESOLUTION (retain historical & audit records; require >=2 consecutive misses unless recovery bulletin confirms clearance)
   const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const stateClearedPrefixes = new Set([
     'FAA_NAS',
     'ISIGMET_VAAC',
@@ -3712,69 +4261,118 @@ async function processLiveFeedScan(
 
   for (let i = newsItems.length - 1; i >= 0; i--) {
     const item = newsItems[i];
-    if (item.status !== 'ACTIVE' || item.isFilteredOut) continue;
+    if (item.status !== 'ACTIVE') continue;
 
-    let shouldAutoClear = false;
-    let clearReason = '';
+    const itemFeedKeys = Array.from(
+      new Set([item.sourceFeedKey, ...(item.corroboratingFeedKeys || [])].filter(Boolean) as string[])
+    ).filter((k) => !k.startsWith('MANUAL:'));
 
-    if (item.sourceFeedKey) {
-      const prefix = item.sourceFeedKey.split(':')[0];
+    if (itemFeedKeys.length === 0) continue;
 
-      // 2a. Official feed condition cleared or expired -> returned to NORMAL
-      if (stateClearedPrefixes.has(prefix) && scan.polledSources.has(prefix) && !scan.activeFeedKeys.has(item.sourceFeedKey)) {
-        shouldAutoClear = true;
-        clearReason = `Returned to NORMAL: ${item.source} cleared this condition.`;
+    // Still present on at least one corroborating source -> reset missed counter cleanly
+    if (itemFeedKeys.some((k) => scan.activeFeedKeys.has(k))) {
+      item.consecutiveMissedPolls = 0;
+      item.lastVerifiedAt = nowIso;
+      continue;
+    }
+
+    let shouldAutoResolve = false;
+    let resolveReason = '';
+    const itemPrefixes = Array.from(new Set(itemFeedKeys.map((k) => k.split(':')[0])));
+
+    // 2a. Explicit recovery bulletin confirms condition normalized (resolves immediately without waiting)
+    const matchingRecovery = scan.recoverySignals.find((r) => {
+      if (r.feedPrefix !== 'NEWS_WIRE' && r.feedPrefix !== 'PSS_IT_WIRE') {
+        return itemPrefixes.includes(r.feedPrefix);
       }
-
-      // 2b. Explicit recovery headline arrived (e.g., "resumes service", "restored", "ground stop lifted")
-      const matchingRecovery = scan.recoverySignals.find((r) => {
-        if (r.feedPrefix !== prefix) return false;
-        if (prefix !== 'NEWS_WIRE' && prefix !== 'PSS_IT_WIRE') return true;
-        const recLower = r.headline.toLowerCase();
-        const itemLower = item.headline.toLowerCase();
-        if (recLower.includes('ground stop') && itemLower.includes('ground stop')) return true;
-        if (recLower.includes('southwest') && itemLower.includes('southwest')) return true;
-        if (recLower.includes('sabre') && itemLower.includes('sabre')) return true;
-        if (recLower.includes('amadeus') && itemLower.includes('amadeus')) return true;
-        return item.impactedAirports.some((ap) => recLower.includes(ap.toLowerCase()));
-      });
-      if (matchingRecovery) {
-        shouldAutoClear = true;
-        clearReason = `Returned to NORMAL per ${matchingRecovery.source}: "${matchingRecovery.headline}".`;
-      }
-
-      // 2c. Wire/PSS incidents automatically clear if FAA National Stop normalized or after 12h with no active feed presence
+      const recLower = r.headline.toLowerCase();
+      const itemLower = item.headline.toLowerCase();
+      const matchesAirport = item.impactedAirports.some((ap) => recLower.includes(ap.toLowerCase()));
       if (
-        !shouldAutoClear &&
-        (prefix === 'NEWS_WIRE' || prefix === 'PSS_IT_WIRE') &&
-        scan.polledSources.has(prefix) &&
-        !scan.activeFeedKeys.has(item.sourceFeedKey)
+        (recLower.includes('ground stop') || recLower.includes('ground delay')) &&
+        (itemLower.includes('ground stop') || itemLower.includes('ground delay')) &&
+        (matchesAirport || itemPrefixes.includes('NEWS_WIRE'))
       ) {
+        return true;
+      }
+      if (!itemPrefixes.includes(r.feedPrefix)) return false;
+      if (recLower.includes('southwest') && itemLower.includes('southwest')) return true;
+      if (recLower.includes('sabre') && itemLower.includes('sabre')) return true;
+      if (recLower.includes('amadeus') && itemLower.includes('amadeus')) return true;
+      return matchesAirport;
+    });
+
+    if (matchingRecovery) {
+      shouldAutoResolve = true;
+      resolveReason = `Returned to NORMAL per ${matchingRecovery.source}: "${matchingRecovery.headline}".`;
+    } else {
+      // 2b. Verify at least one relevant source polled cleanly (never resolve or increment miss count during feed outage)
+      const anyPolledCleanly = itemPrefixes.some((prefix) => scan.polledSources.has(prefix));
+      if (!anyPolledCleanly) {
+        continue;
+      }
+
+      const nextMissCount = (item.consecutiveMissedPolls || 0) + 1;
+      item.consecutiveMissedPolls = nextMissCount;
+
+      const hasOfficialPrefix = itemPrefixes.some((p) => stateClearedPrefixes.has(p));
+      if (hasOfficialPrefix && nextMissCount >= 2) {
+        shouldAutoResolve = true;
+        resolveReason = `Returned to NORMAL: Condition remained clear across ${nextMissCount} consecutive polls from ${item.source}.`;
+      } else if (!hasOfficialPrefix) {
         const ingestedMs = Date.parse(item.ingestedAt);
         const ageHrs = Number.isNaN(ingestedMs) ? 0 : (nowMs - ingestedMs) / (60 * 60 * 1000);
         if (
-          item.sourceFeedKey === 'NEWS_WIRE:US_NATIONWIDE_GROUND_STOP' &&
+          itemFeedKeys.includes('NEWS_WIRE:US_NATIONWIDE_GROUND_STOP') &&
           scan.polledSources.has('FAA_NAS') &&
-          !Array.from(scan.activeFeedKeys).some((k) => k.startsWith('FAA_NAS:NATIONAL_STOP'))
+          !Array.from(scan.activeFeedKeys).some((k) => k.startsWith('FAA_NAS:NATIONAL_STOP')) &&
+          nextMissCount >= 2
         ) {
-          shouldAutoClear = true;
-          clearReason = 'Returned to NORMAL: FAA National Stop cleared from official NAS telemetry.';
-        } else if (ageHrs >= 12) {
-          shouldAutoClear = true;
-          clearReason = 'Returned to NORMAL: Disruption aged out (>12h) with no ongoing wire alerts.';
+          shouldAutoResolve = true;
+          resolveReason = 'Returned to NORMAL: FAA National Stop remained cleared across consecutive NAS scans.';
+        } else if (ageHrs >= 12 && nextMissCount >= 2) {
+          shouldAutoResolve = true;
+          resolveReason = 'Returned to NORMAL: Disruption aged out (>12h) with no ongoing wire alerts.';
         }
       }
     }
 
-    if (shouldAutoClear) {
-      throwIfScanCancelled(signal, generation, 'before auto-clear mutation');
-      // Remove automatically from active newsItems so notification disappears without manual action!
-      newsItems.splice(i, 1);
+    if (shouldAutoResolve) {
+      throwIfScanCancelled(signal, generation, 'before auto-resolve mutation');
+      const updatedResolved: IngestedNewsItem = {
+        ...item,
+        status: 'RESOLVED',
+        autoResolved: true,
+        resolvedAt: nowIso,
+        resolutionNote: resolveReason,
+        hasSeverityChanged: false,
+        consecutiveMissedPolls: 0,
+        resolvedBy: 'system',
+        resolvedByDisplayName: 'SkyAlert Automation',
+        resolvedByRole: 'ADMIN',
+        updatedBy: 'system',
+        updatedByDisplayName: 'SkyAlert Automation',
+        updatedByRole: 'ADMIN',
+        updatedAt: nowIso,
+        auditHistory: [
+          ...(item.auditHistory || []).slice(-49),
+          {
+            action: 'ALERT_RESOLVED',
+            actorUsername: 'system',
+            actorDisplayName: 'SkyAlert Automation',
+            actorRole: 'ADMIN',
+            timestamp: nowIso,
+            details: resolveReason,
+          },
+        ],
+      };
+
+      newsItems[i] = updatedResolved;
       autoClearedNormalCount++;
       autoResolvedCount++;
 
-      if (item.sourceFeedKey) {
-        clearedIncidentHistory.set(item.sourceFeedKey, {
+      for (const feedKey of itemFeedKeys) {
+        clearedIncidentHistory.set(feedKey, {
           resolvedAtMs: nowMs,
           publishedAt: item.publishedAt,
         });
@@ -3784,11 +4382,8 @@ async function processLiveFeedScan(
         if (tracked) tracked.lastSeverity = 'LOW';
       }
 
-      broadcastSSE('ITEM_AUTO_REMOVED', {
-        id: item.id,
-        headline: item.headline,
-        sourceFeedKey: item.sourceFeedKey,
-        reason: clearReason,
+      broadcastSSE('ITEM_UPDATED', {
+        item: updatedResolved,
         stats: calculateDaemonStats(),
       });
     }
@@ -3804,6 +4399,7 @@ async function processLiveFeedScan(
     updatedCount,
     autoResolvedCount,
     scannedSources: Array.from(scan.polledSources),
+    degradedFeeds: Array.from(scan.failedSources),
   };
 }
 
@@ -3847,6 +4443,7 @@ export interface PollScanSummary {
   updatedCount: number;
   autoResolvedCount: number;
   scannedSources: string[];
+  degradedFeeds?: string[];
 }
 
 export interface CreateAppOptions {
@@ -3877,6 +4474,7 @@ export interface CreateAppOptions {
   outboundRequestFn?: typeof safeOutboundHttpsRequest;
   geminiGenerateContentFn?: GeminiGenerateContentFn;
   broadcastStore?: BroadcastStore | null;
+  userStore?: UserStore | null;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -3901,6 +4499,7 @@ export function createApp(options: CreateAppOptions = {}) {
     lastSuccessfulPollAt = null;
     lastScanAttemptAt = null;
     lastPollError = null;
+    lastDegradedFeeds = [];
     daemonConfig = loadSavedConfig(options.skipDiskConfig);
   } else if (options.skipDiskConfig) {
     daemonConfig = loadSavedConfig(true);
@@ -3929,6 +4528,24 @@ export function createApp(options: CreateAppOptions = {}) {
       : isSqlConfigured()
       ? createPgBroadcastStore(db)
       : null;
+
+  const userStore: UserStore | null =
+    options.userStore !== undefined
+      ? options.userStore
+      : isSqlConfigured()
+      ? createPgUserStore(db)
+      : null;
+
+  const getActorAttribution = (req: Request): {
+    username: string;
+    displayName: string;
+    role: UserRole;
+  } => {
+    const username = req.user?.username || 'system';
+    const displayName = req.user?.displayName || username;
+    const role: UserRole = req.user?.role || 'OPERATOR';
+    return { username, displayName, role };
+  };
 
   const validateOriginAndCsrf = createOriginAndCsrfValidator({
     isProduction,
@@ -4008,6 +4625,7 @@ export function createApp(options: CreateAppOptions = {}) {
       throwIfScanCancelled(ac.signal, generation, 'post-race commit');
       lastSuccessfulPollAt = new Date().toISOString();
       lastPollError = null;
+      lastDegradedFeeds = result.degradedFeeds ? [...result.degradedFeeds] : [];
       return { busy: false, result };
     } catch (err) {
       if (timedOut) {
@@ -4084,41 +4702,94 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  app.get('/api/auth/status', (_req: Request, res: Response) => {
+  app.get('/api/auth/status', async (_req: Request, res: Response) => {
+    const hasSqlUser = userStore ? await userStore.hasAnyActiveUser() : false;
     res.json({
-      authConfigured: authManager.hasAdminAccount(),
+      authConfigured: authManager.hasAnyAccount() || hasSqlUser,
       productionMode: authManager.isProductionMode(),
     });
   });
 
-  app.post('/api/auth/login', validateOriginAndCsrf, authLimiter, (req: Request, res: Response) => {
-    if (!authManager.hasAnyAccount()) {
-      res.status(503).json({ ok: false, error: 'Authentication is not configured on the server.' });
-      return;
-    }
+  app.post(
+    '/api/auth/login',
+    validateOriginAndCsrf,
+    authLimiter,
+    async (req: Request, res: Response, next: NextFunction) => {
+      const parsed = AuthLoginSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          ok: false,
+          error: 'Validation failed',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
 
-    const parsed = AuthLoginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ ok: false, error: 'Validation failed', details: parsed.error.issues.map((i) => i.message) });
-      return;
-    }
+      try {
+        const pin = (parsed.data.pin ?? parsed.data.passcode)!;
+        const username = parsed.data.username;
 
-    const session = authManager.authenticate(parsed.data.passcode, parsed.data.username);
-    if (!session) {
-      res.status(401).json({ ok: false, error: 'Invalid credentials.' });
-      return;
-    }
+        if (userStore) {
+          const sqlAuth = await userStore.authenticateByPin(pin, username);
+          if (sqlAuth.status === 'INACTIVE') {
+            res.status(401).json({
+              ok: false,
+              error: 'This user account is inactive. Contact an administrator.',
+            });
+            return;
+          }
+          if (sqlAuth.status === 'ACTIVE') {
+            const session = authManager.issueSession(
+              sqlAuth.user.userKey,
+              sqlAuth.user.role,
+              undefined,
+              sqlAuth.user.displayName
+            );
+            res.status(200).json({
+              ok: true,
+              token: session.token,
+              user: {
+                username: session.username,
+                displayName: session.displayName,
+                role: session.role,
+                expiresAt: session.expiresAt,
+              },
+            });
+            return;
+          }
+        }
 
-    res.status(200).json({
-      ok: true,
-      token: session.token,
-      user: {
-        username: session.username,
-        role: session.role,
-        expiresAt: session.expiresAt,
-      },
-    });
-  });
+        const hasSqlUsers = userStore ? await userStore.hasAnyActiveUser() : false;
+        if (!authManager.hasAnyAccount() && !hasSqlUsers) {
+          res.status(401).json({
+            ok: false,
+            error:
+              'Authentication is not configured on the server. Set SKYALERT_ADMIN_PASSCODE in runtime secrets or provision an active user.',
+          });
+          return;
+        }
+
+        const session = authManager.authenticate(pin, username);
+        if (!session) {
+          res.status(401).json({ ok: false, error: 'Invalid PIN or credentials.' });
+          return;
+        }
+
+        res.status(200).json({
+          ok: true,
+          token: session.token,
+          user: {
+            username: session.username,
+            displayName: session.displayName,
+            role: session.role,
+            expiresAt: session.expiresAt,
+          },
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   app.post('/api/auth/logout', validateOriginAndCsrf, authManager.requireAuth, (req: Request, res: Response) => {
     if (req.user?.jti) {
@@ -4146,6 +4817,166 @@ export function createApp(options: CreateAppOptions = {}) {
         res.json({ success: true, username: parsed.data.username, role: parsed.data.role });
       } catch (err: unknown) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to provision role account.' });
+      }
+    }
+  );
+
+  const requireUserStore = (_req: Request, res: Response): UserStore | null => {
+    if (!userStore) {
+      res.status(500).json({ error: 'User directory database is not configured.' });
+      return null;
+    }
+    return userStore;
+  };
+
+  app.get(
+    '/api/users',
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireUserStore(req, res);
+      if (!store) return;
+      try {
+        const users = await store.listUsers();
+        res.json({ users });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/users',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireUserStore(req, res);
+      if (!store) return;
+      const parsed = CreateOpsUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid user account payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+
+      if (authManager.isPasscodeInUse(parsed.data.pin)) {
+        res.status(409).json({
+          error: 'That PIN is already in use by a configured system credential. Choose a unique individual PIN.',
+        });
+        return;
+      }
+
+      try {
+        const user = await store.createUser(parsed.data, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        res.status(201).json({ user });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.patch(
+    '/api/users/:id',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireUserStore(req, res);
+      if (!store) return;
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+
+      const parsed = UpdateOpsUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid user update payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+
+      try {
+        if (parsed.data.isActive === false) {
+          const existing = (await store.listUsers()).find((u) => u.id === id);
+          if (existing && existing.userKey.toLowerCase() === req.user!.username.toLowerCase()) {
+            res.status(409).json({
+              error: 'Cannot deactivate your own active administrator account while signed in.',
+            });
+            return;
+          }
+        }
+
+        const updated = await store.updateUser(
+          id,
+          parsed.data,
+          { username: req.user!.username, role: req.user!.role },
+          { hasEnvAdminFallback: authManager.hasAdminAccount() }
+        );
+
+        if (!updated.user.isActive || parsed.data.role !== undefined) {
+          const jtis = authManager.revokeSessionsForUser(updated.user.userKey);
+          closeSseSessionsForJtis(jtis);
+        }
+
+        res.json({ user: updated.user });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/users/:id/reset-pin',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('ADMIN'),
+    async (req: Request, res: Response, next: NextFunction) => {
+      const store = requireUserStore(req, res);
+      if (!store) return;
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+
+      const parsed = ResetOpsUserPinSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid PIN reset payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+
+      if (authManager.isPasscodeInUse(parsed.data.pin)) {
+        res.status(409).json({
+          error: 'That PIN is already in use by a configured system credential. Choose a unique individual PIN.',
+        });
+        return;
+      }
+
+      try {
+        const user = await store.resetUserPin(id, parsed.data.pin, {
+          username: req.user!.username,
+          role: req.user!.role,
+        });
+        const jtis = authManager.revokeSessionsForUser(user.userKey);
+        closeSseSessionsForJtis(jtis);
+        res.json({ user });
+      } catch (err) {
+        next(err);
       }
     }
   );
@@ -4238,15 +5069,23 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
+  // Read-only public TV wallboard data feed (strictly sanitized WallboardPayload only)
   app.get(
     '/api/wallboard',
-    authManager.requireAuth,
-    authManager.requireRole('VIEWER'),
     async (_req: Request, res: Response, next: NextFunction) => {
       try {
-        const operationalItems = newsItems.filter(
-          (item) => !item.isFilteredOut && !item.isDuplicateDropped
-        );
+        const operationalItems = newsItems.filter((item) => {
+          if (item.isDuplicateDropped) return false;
+          const isHighOrCritical = item.severity === 'CRITICAL' || item.severity === 'HIGH';
+          if (item.status === 'RESOLVED') {
+            const wasHighOrCritical =
+              isHighOrCritical ||
+              item.previousSeverity === 'CRITICAL' ||
+              item.previousSeverity === 'HIGH';
+            return wasHighOrCritical && (!item.isFilteredOut || item.previousSeverity === 'HIGH' || item.previousSeverity === 'CRITICAL');
+          }
+          return !item.isFilteredOut && isHighOrCritical;
+        });
         const incidents = operationalItems.map(projectWallboardIncident);
         const isStale =
           !daemonConfig.systemArmed ||
@@ -4274,6 +5113,7 @@ export function createApp(options: CreateAppOptions = {}) {
           systemArmed: daemonConfig.systemArmed,
           pollingIntervalSeconds: daemonConfig.pollingIntervalSeconds,
           isStale,
+          ...(lastDegradedFeeds.length > 0 ? { degradedFeeds: [...lastDegradedFeeds] } : {}),
           incidents,
           broadcasts: wallboardBroadcasts,
         };
@@ -4435,7 +5275,7 @@ export function createApp(options: CreateAppOptions = {}) {
         });
       } catch (err: unknown) {
         const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err));
-        res.status(502).json({ success: false, detail: `Teams connection error: ${msg}` });
+        res.status(500).json({ success: false, detail: `Teams connection error: ${msg}` });
       }
     }
   );
@@ -4487,6 +5327,8 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       try {
+        const actor = getActorAttribution(req);
+        const nowIso = new Date().toISOString();
         const cleanSourceBase = (parsed.data.source || 'Operator Wire Entry').replace(/\s*\[Manual Entry\]$/i, '').trim();
         const manualSourceLabel = `${cleanSourceBase} [Manual Entry]`;
 
@@ -4498,13 +5340,53 @@ export function createApp(options: CreateAppOptions = {}) {
           {
             sourceFeedKey: `MANUAL:${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`,
             verificationStatus: 'MANUAL_UNVERIFIED',
-            verifiedBy: [`Manual Operator Entry (${req.user?.username || 'operator'}) — Unverified`],
+            verifiedBy: [`Manual Operator Entry (${actor.displayName}) — Unverified`],
             telemetrySource: 'MANUAL_UNVERIFIED',
             isManualEntry: true,
             outboundRequestFn: outboundRequest,
             geminiGenerateContentFn: geminiGenerateContent,
           }
         );
+
+        if (parsed.data.severity) {
+          newItem.severity = parsed.data.severity;
+          newItem.isFilteredOut = false;
+          newItem.priorityScore = Math.max(
+            newItem.priorityScore,
+            parsed.data.severity === 'CRITICAL' ? 92 : parsed.data.severity === 'HIGH' ? 76 : 58
+          );
+          newItem.filterReason = `Published manually at ${parsed.data.severity} severity by ${actor.displayName}`;
+        }
+        if (parsed.data.impactedAirports && parsed.data.impactedAirports.length > 0) {
+          newItem.impactedAirports = Array.from(
+            new Set(parsed.data.impactedAirports.map((c) => c.trim().toUpperCase()))
+          );
+        }
+        if (parsed.data.recommendedAction) {
+          newItem.recommendedAction = parsed.data.recommendedAction.trim();
+        }
+
+        newItem.createdBy = actor.username;
+        newItem.createdByDisplayName = actor.displayName;
+        newItem.createdByRole = actor.role;
+        newItem.updatedBy = actor.username;
+        newItem.updatedByDisplayName = actor.displayName;
+        newItem.updatedByRole = actor.role;
+        newItem.updatedAt = nowIso;
+        newItem.auditHistory = [
+          {
+            action: 'ALERT_CREATED',
+            actorUsername: actor.username,
+            actorDisplayName: actor.displayName,
+            actorRole: actor.role,
+            timestamp: nowIso,
+            details: `Created alert (${newItem.severity})${
+              newItem.impactedAirports.length > 0
+                ? ` · Airports: ${newItem.impactedAirports.join(', ')}`
+                : ''
+            }`,
+          },
+        ];
 
         newsItems.unshift(newItem);
         commitTrackedIncident(newItem);
@@ -4514,6 +5396,117 @@ export function createApp(options: CreateAppOptions = {}) {
       } catch (err) {
         next(err);
       }
+    }
+  );
+
+  app.patch(
+    '/api/system/items/:id',
+    validateOriginAndCsrf,
+    dispatchLimiter,
+    authManager.requireAuth,
+    authManager.requireRole('OPERATOR'),
+    (req: Request, res: Response) => {
+      const itemId = String(req.params.id || '').trim();
+      if (!itemId || itemId.length > 120) {
+        res.status(400).json({ error: 'Invalid incident ID.' });
+        return;
+      }
+
+      const parsed = UpdateIncidentSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: 'Invalid incident update payload',
+          details: parsed.error.issues.map((i) => i.message),
+        });
+        return;
+      }
+
+      const itemIndex = newsItems.findIndex((i) => i.id === itemId);
+      if (itemIndex === -1) {
+        res.status(404).json({ error: 'Incident not found' });
+        return;
+      }
+
+      const actor = getActorAttribution(req);
+      const nowIso = new Date().toISOString();
+      const item = { ...newsItems[itemIndex] };
+      const changedFields: string[] = [];
+
+      if (parsed.data.headline !== undefined && parsed.data.headline !== item.headline) {
+        item.headline = parsed.data.headline;
+        changedFields.push('headline');
+      }
+      if (parsed.data.summary !== undefined && parsed.data.summary !== item.summary) {
+        item.summary = parsed.data.summary;
+        changedFields.push('summary');
+      }
+      if (parsed.data.severity !== undefined && parsed.data.severity !== item.severity) {
+        item.previousSeverity = item.severity;
+        item.severity = parsed.data.severity;
+        item.hasSeverityChanged = true;
+        item.isFilteredOut = false;
+        changedFields.push(`severity:${parsed.data.severity}`);
+      }
+      if (parsed.data.impactedAirports !== undefined) {
+        item.impactedAirports = Array.from(
+          new Set(parsed.data.impactedAirports.map((c) => c.trim().toUpperCase()))
+        );
+        changedFields.push('impactedAirports');
+      }
+      if (parsed.data.recommendedAction !== undefined) {
+        item.recommendedAction = parsed.data.recommendedAction;
+        changedFields.push('recommendedAction');
+      }
+      if (parsed.data.resolutionNote !== undefined) {
+        item.resolutionNote = parsed.data.resolutionNote;
+        changedFields.push('resolutionNote');
+      }
+      if (parsed.data.status !== undefined && parsed.data.status !== item.status) {
+        item.status = parsed.data.status;
+        if (parsed.data.status === 'RESOLVED') {
+          item.resolvedAt = nowIso;
+          item.resolvedBy = actor.username;
+          item.resolvedByDisplayName = actor.displayName;
+          item.resolvedByRole = actor.role;
+          item.hasSeverityChanged = false;
+          if (!item.resolutionNote) {
+            item.resolutionNote = 'Incident marked resolved by operations.';
+          }
+          if (item.incidentFingerprint) {
+            const tracked = trackedIncidents.get(item.incidentFingerprint);
+            if (tracked) tracked.lastSeverity = 'LOW';
+          }
+        } else {
+          item.resolvedAt = undefined;
+          item.resolvedBy = undefined;
+          item.resolvedByDisplayName = undefined;
+          item.resolvedByRole = undefined;
+        }
+        changedFields.push(`status:${parsed.data.status}`);
+      }
+
+      item.updatedBy = actor.username;
+      item.updatedByDisplayName = actor.displayName;
+      item.updatedByRole = actor.role;
+      item.updatedAt = nowIso;
+      item.auditHistory = [
+        ...(item.auditHistory || []).slice(-49),
+        {
+          action: 'ALERT_UPDATED',
+          actorUsername: actor.username,
+          actorDisplayName: actor.displayName,
+          actorRole: actor.role,
+          timestamp: nowIso,
+          details:
+            changedFields.length > 0
+              ? `Updated incident fields: ${changedFields.join(', ')}`
+              : 'Incident metadata verified/saved',
+        },
+      ];
+
+      newsItems[itemIndex] = item;
+      broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
+      res.json({ success: true, item, stats: calculateDaemonStats() });
     }
   );
 
@@ -4592,9 +5585,29 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
+      const actor = getActorAttribution(req);
+      const nowIso = new Date().toISOString();
       const item = newsItems[itemIndex];
       const receipt = await dispatchToMSTeamsChannel(daemonConfig.msTeamsWebhookUrl, item);
       item.teamsDispatch = receipt;
+      item.dispatchedBy = actor.username;
+      item.dispatchedByDisplayName = actor.displayName;
+      item.dispatchedByRole = actor.role;
+      item.updatedBy = actor.username;
+      item.updatedByDisplayName = actor.displayName;
+      item.updatedByRole = actor.role;
+      item.updatedAt = nowIso;
+      item.auditHistory = [
+        ...(item.auditHistory || []).slice(-49),
+        {
+          action: 'ALERT_DISPATCHED_TEAMS',
+          actorUsername: actor.username,
+          actorDisplayName: actor.displayName,
+          actorRole: actor.role,
+          timestamp: nowIso,
+          details: `Triggered MS Teams dispatch (${receipt.status || (receipt.dispatched ? 'SENT' : 'UNSENT')})`,
+        },
+      ];
 
       newsItems[itemIndex] = { ...item };
       broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
@@ -4671,9 +5684,29 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
+      const actor = getActorAttribution(req);
+      const nowIso = new Date().toISOString();
       const item = newsItems[itemIndex];
       const receipt = await dispatchToWhatsAppChannel(daemonConfig, item);
       item.whatsAppDispatch = receipt;
+      item.dispatchedBy = actor.username;
+      item.dispatchedByDisplayName = actor.displayName;
+      item.dispatchedByRole = actor.role;
+      item.updatedBy = actor.username;
+      item.updatedByDisplayName = actor.displayName;
+      item.updatedByRole = actor.role;
+      item.updatedAt = nowIso;
+      item.auditHistory = [
+        ...(item.auditHistory || []).slice(-49),
+        {
+          action: 'ALERT_DISPATCHED_WHATSAPP',
+          actorUsername: actor.username,
+          actorDisplayName: actor.displayName,
+          actorRole: actor.role,
+          timestamp: nowIso,
+          details: `Triggered WhatsApp dispatch (${receipt.status || (receipt.dispatched ? 'SENT' : 'UNSENT')})`,
+        },
+      ];
 
       newsItems[itemIndex] = { ...item };
       broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
@@ -4730,9 +5763,29 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
+      const actor = getActorAttribution(req);
+      const nowIso = new Date().toISOString();
       const item = newsItems[itemIndex];
       const receipt = await dispatchToEmailChannel(daemonConfig, item);
       item.emailDispatch = receipt;
+      item.dispatchedBy = actor.username;
+      item.dispatchedByDisplayName = actor.displayName;
+      item.dispatchedByRole = actor.role;
+      item.updatedBy = actor.username;
+      item.updatedByDisplayName = actor.displayName;
+      item.updatedByRole = actor.role;
+      item.updatedAt = nowIso;
+      item.auditHistory = [
+        ...(item.auditHistory || []).slice(-49),
+        {
+          action: 'ALERT_DISPATCHED_EMAIL',
+          actorUsername: actor.username,
+          actorDisplayName: actor.displayName,
+          actorRole: actor.role,
+          timestamp: nowIso,
+          details: `Triggered Email dispatch (${receipt.status || (receipt.dispatched ? 'SENT' : 'UNSENT')})`,
+        },
+      ];
 
       newsItems[itemIndex] = { ...item };
       broadcastSSE('ITEM_UPDATED', { item, stats: calculateDaemonStats() });
@@ -4760,13 +5813,33 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
+      const actor = getActorAttribution(req);
+      const nowIso = new Date().toISOString();
       const item = newsItems[itemIndex];
       item.status = 'RESOLVED';
-      item.resolvedAt = new Date().toISOString();
+      item.resolvedAt = nowIso;
       item.resolutionNote =
         parsed.data.resolutionNote ||
         'Runway surface inspection complete and emergency hold lifted. Normal flight operations restored.';
       item.hasSeverityChanged = false;
+      item.resolvedBy = actor.username;
+      item.resolvedByDisplayName = actor.displayName;
+      item.resolvedByRole = actor.role;
+      item.updatedBy = actor.username;
+      item.updatedByDisplayName = actor.displayName;
+      item.updatedByRole = actor.role;
+      item.updatedAt = nowIso;
+      item.auditHistory = [
+        ...(item.auditHistory || []).slice(-49),
+        {
+          action: 'ALERT_RESOLVED',
+          actorUsername: actor.username,
+          actorDisplayName: actor.displayName,
+          actorRole: actor.role,
+          timestamp: nowIso,
+          details: item.resolutionNote,
+        },
+      ];
 
       if (item.incidentFingerprint) {
         const tracked = trackedIncidents.get(item.incidentFingerprint);
@@ -4809,6 +5882,7 @@ export function createApp(options: CreateAppOptions = {}) {
       lastSuccessfulPollAt = null;
       lastScanAttemptAt = null;
       lastPollError = null;
+      lastDegradedFeeds = [];
       broadcastSSE('RESET', { newsItems, stats: calculateDaemonStats() });
       if (!isPollingInProgress && daemonConfig.systemArmed && options.enableAutoPolling !== false) {
         runPollWithLock().catch((err) =>
@@ -4825,7 +5899,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   const requireBroadcastStore = (_req: Request, res: Response): BroadcastStore | null => {
     if (!broadcastStore) {
-      res.status(503).json({ error: 'Broadcast persistence database is not configured.' });
+      res.status(500).json({ error: 'Broadcast persistence database is not configured.' });
       return null;
     }
     return broadcastStore;
@@ -5193,7 +6267,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // Centralized Error Handler — hides stack traces, PII, and internal secrets
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof BroadcastStoreError) {
+    if (err instanceof BroadcastStoreError || err instanceof UserStoreError) {
       res.status(err.statusCode).json({ error: err.message });
       return;
     }
@@ -5238,25 +6312,46 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 }
 
-async function startServer() {
-  const port = Number(process.env.PORT) || 3000;
-  const { app, authManager, runPollWithLock } = createApp();
-  const isProduction = process.env.NODE_ENV === 'production';
-
+export async function mountFrontendRoutes(
+  app: express.Express,
+  isProduction: boolean,
+  distPath = path.join(__dirname, 'dist')
+): Promise<{ closeFrontend?: () => Promise<void> }> {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found.' });
+        return;
+      }
+      vite.middlewares(req, res, next);
     });
+    return {
+      closeFrontend: () => vite.close(),
+    };
   }
+
+  app.use(express.static(distPath));
+  app.get('*', (req: Request, res: Response) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) {
+      res.status(404).json({ error: 'API endpoint not found.' });
+      return;
+    }
+    res.sendFile(path.join(distPath, 'index.html'));
+  });
+  return {};
+}
+
+export async function startServer() {
+  const port = Number(process.env.PORT) || 3000;
+  const { app, authManager, runPollWithLock } = createApp();
+  const isProduction = process.env.NODE_ENV === 'production';
+
+  await mountFrontendRoutes(app, isProduction);
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`SkyAlert live flight disruption system running on 0.0.0.0:${port} [${process.env.NODE_ENV || 'development'}]`);
@@ -5279,15 +6374,24 @@ async function startServer() {
   });
 }
 
-const isMainEntry =
-  typeof process !== 'undefined' &&
-  Array.isArray(process.argv) &&
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === __filename &&
-  process.env.NODE_ENV !== 'test' &&
-  !process.env.VITEST;
+function isExecutedAsMainModule(): boolean {
+  if (
+    typeof process === 'undefined' ||
+    !Array.isArray(process.argv) ||
+    !process.argv[1] ||
+    process.env.NODE_ENV === 'test' ||
+    Boolean(process.env.VITEST)
+  ) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
 
-if (isMainEntry) {
+if (isExecutedAsMainModule()) {
   startServer().catch((err) => {
     console.error('Fatal server startup error:', sanitizeSecretText(err instanceof Error ? err.message : String(err)));
     process.exit(1);

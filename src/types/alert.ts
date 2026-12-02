@@ -89,8 +89,26 @@ export interface IngestedNewsItem {
   resolvedAt?: string;
   resolutionNote?: string;
   sourceFeedKey?: string;
+  corroboratingFeedKeys?: string[];
+  consecutiveMissedPolls?: number;
+  lastVerifiedAt?: string;
   autoResolved?: boolean;
   isManualEntry?: boolean;
+  // User attribution & audit trail
+  createdBy?: string;
+  createdByDisplayName?: string;
+  createdByRole?: UserRole;
+  updatedBy?: string;
+  updatedByDisplayName?: string;
+  updatedByRole?: UserRole;
+  updatedAt?: string;
+  resolvedBy?: string;
+  resolvedByDisplayName?: string;
+  resolvedByRole?: UserRole;
+  dispatchedBy?: string;
+  dispatchedByDisplayName?: string;
+  dispatchedByRole?: UserRole;
+  auditHistory?: IncidentAuditEntry[];
   // Cross-verification & live telemetry provenance
   verificationStatus?:
     | 'CROSS_VERIFIED'
@@ -107,6 +125,21 @@ export interface IngestedNewsItem {
   teamsDispatch: TeamsDispatchReceipt;
   whatsAppDispatch?: WhatsAppDispatchReceipt;
   emailDispatch?: EmailDispatchReceipt;
+}
+
+export interface IncidentAuditEntry {
+  action:
+    | 'ALERT_CREATED'
+    | 'ALERT_UPDATED'
+    | 'ALERT_RESOLVED'
+    | 'ALERT_DISPATCHED_TEAMS'
+    | 'ALERT_DISPATCHED_WHATSAPP'
+    | 'ALERT_DISPATCHED_EMAIL';
+  actorUsername: string;
+  actorDisplayName?: string;
+  actorRole: UserRole;
+  timestamp: string;
+  details: string;
 }
 
 export interface MaskedSecretInfo {
@@ -218,8 +251,21 @@ export type UserRole = 'ADMIN' | 'OPERATOR' | 'VIEWER';
 
 export interface AuthSessionUser {
   username: string;
+  displayName?: string;
   role: UserRole;
   expiresAt: string;
+}
+
+export interface OpsUserAccount {
+  id: number;
+  userKey: string;
+  displayName: string;
+  role: UserRole;
+  isActive: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string | null;
 }
 
 export interface SystemDaemonStats {
@@ -243,6 +289,7 @@ export interface SystemDaemonStats {
   lastEmailDispatchTimestamp?: string;
   lastEmailDispatchStatus?: string;
   autoClearedNormalCount?: number;
+  degradedFeeds?: string[];
 }
 
 export type WallboardVerificationState =
@@ -395,6 +442,7 @@ export interface WallboardPayload {
   systemArmed: boolean;
   pollingIntervalSeconds: number;
   isStale: boolean;
+  degradedFeeds?: string[];
   incidents: WallboardIncident[];
   broadcasts?: WallboardBroadcastSummary[];
 }

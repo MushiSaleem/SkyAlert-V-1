@@ -74,8 +74,40 @@ export const ManualIngestSchema = z
         'IATA_AIRLINE_OPS',
       ])
       .optional(),
+    severity: z.enum(['CRITICAL', 'HIGH', 'MEDIUM']).optional(),
+    impactedAirports: z
+      .array(z.string().trim().regex(/^[A-Za-z]{3,4}$/, 'Airport code must be 3-4 letters'))
+      .max(20)
+      .optional(),
+    recommendedAction: z.string().trim().max(500).optional(),
   })
   .strict();
+
+export const UpdateIncidentSchema = z
+  .object({
+    headline: z.string().trim().min(5, 'Headline must be at least 5 characters').max(300).optional(),
+    summary: z.string().trim().min(3, 'Summary must be at least 3 characters').max(2000).optional(),
+    severity: z.enum(['CRITICAL', 'HIGH', 'MEDIUM']).optional(),
+    impactedAirports: z
+      .array(z.string().trim().regex(/^[A-Za-z]{3,4}$/, 'Airport code must be 3-4 letters'))
+      .max(20)
+      .optional(),
+    recommendedAction: z.string().trim().max(500).optional(),
+    status: z.enum(['ACTIVE', 'RESOLVED']).optional(),
+    resolutionNote: z.string().trim().max(500).optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      data.headline !== undefined ||
+      data.summary !== undefined ||
+      data.severity !== undefined ||
+      data.impactedAirports !== undefined ||
+      data.recommendedAction !== undefined ||
+      data.status !== undefined ||
+      data.resolutionNote !== undefined,
+    { message: 'At least one incident field must be provided.' }
+  );
 
 export const DispatchItemSchema = z
   .object({
@@ -111,18 +143,93 @@ export const TestEmailSchema = z
   })
   .strict();
 
+const WEAK_PIN_SEQUENCES = new Set([
+  '000000',
+  '111111',
+  '123456',
+  '654321',
+  '012345',
+  '543210',
+  '1234567',
+  '12345678',
+  '87654321',
+  '00000000',
+]);
+
+export function validatePinFormat(pin: string): string | null {
+  if (pin.length < 6 || pin.length > 32) {
+    return 'Individual PIN must be 6 to 32 characters long.';
+  }
+  if (/\s/.test(pin)) {
+    return 'Individual PIN cannot contain spaces.';
+  }
+  if (new Set(pin).size < 3 || WEAK_PIN_SEQUENCES.has(pin)) {
+    return 'Choose a stronger individual PIN (at least 3 unique characters; avoid sequential numbers).';
+  }
+  return null;
+}
+
+const PinFieldSchema = z
+  .string()
+  .min(6, 'PIN must be at least 6 characters')
+  .max(32, 'PIN must be at most 32 characters')
+  .superRefine((val, ctx) => {
+    const err = validatePinFormat(val);
+    if (err) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: err });
+    }
+  });
+
 export const AuthLoginSchema = z
   .object({
     username: z.string().trim().min(1).max(64).optional(),
-    passcode: z.string().min(1, 'Passcode is required').max(128),
+    passcode: z.string().min(1).max(128).optional(),
+    pin: z.string().min(1).max(128).optional(),
   })
-  .strict();
+  .strict()
+  .refine((data) => Boolean((data.pin ?? data.passcode)?.length), {
+    message: 'PIN is required',
+  });
 
 export const AuthRoleCreateSchema = z
   .object({
     username: z.string().trim().min(2).max(64),
     role: z.enum(['OPERATOR', 'VIEWER']),
     passcode: z.string().min(10, 'Passcode must be at least 10 characters').max(128),
+  })
+  .strict();
+
+export const CreateOpsUserSchema = z
+  .object({
+    userKey: z
+      .string()
+      .trim()
+      .regex(
+        /^[A-Za-z0-9._-]{2,48}$/,
+        'User ID must be 2-48 letters, numbers, dots, underscores, or hyphens'
+      ),
+    displayName: z.string().trim().min(2, 'Display name must be at least 2 characters').max(80),
+    role: z.enum(['ADMIN', 'OPERATOR', 'VIEWER']),
+    pin: PinFieldSchema,
+    isActive: z.boolean().optional(),
+  })
+  .strict();
+
+export const UpdateOpsUserSchema = z
+  .object({
+    displayName: z.string().trim().min(2, 'Display name must be at least 2 characters').max(80).optional(),
+    role: z.enum(['ADMIN', 'OPERATOR', 'VIEWER']).optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (data) => data.displayName !== undefined || data.role !== undefined || data.isActive !== undefined,
+    { message: 'At least one user field must be provided.' }
+  );
+
+export const ResetOpsUserPinSchema = z
+  .object({
+    pin: PinFieldSchema,
   })
   .strict();
 

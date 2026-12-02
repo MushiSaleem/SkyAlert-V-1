@@ -306,8 +306,8 @@ export const TeamsChannelConfigModal: React.FC<TeamsChannelConfigModalProps> = (
                       : 'bg-slate-900 border-slate-800 text-slate-400'
                   }`}
                 >
-                  <div>High & Critical Only</div>
-                  <div className="text-[10px] text-slate-400">(Major Hubs & Oceanic Tracks)</div>
+                  <div>High &amp; Critical Only (Recommended)</div>
+                  <div className="text-[10px] text-slate-400">(Default Operations Wallboard Threshold)</div>
                 </button>
               </div>
             </div>

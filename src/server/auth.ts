@@ -5,6 +5,7 @@ import type { UserRole } from '../types/alert.ts';
 export interface AuthenticatedUser {
   jti: string;
   username: string;
+  displayName: string;
   role: UserRole;
   expiresAt: string;
 }
@@ -19,6 +20,7 @@ declare global {
 
 interface StoredCredential {
   username: string;
+  displayName: string;
   role: UserRole;
   salt: string;
   hashHex: string;
@@ -27,6 +29,7 @@ interface StoredCredential {
 interface SessionRecord {
   jti: string;
   username: string;
+  displayName: string;
   role: UserRole;
   expiresAtMs: number;
   revoked: boolean;
@@ -270,20 +273,21 @@ export class SkyAlertAuthManager {
       (!this.isProduction || (viewerPass.length >= 12 && hasMinimumEntropy(viewerPass)));
 
     if (adminValid) {
-      this.setCredential('admin', 'ADMIN', adminPass);
+      this.setCredential('admin', 'ADMIN', adminPass, 'System Administrator');
     }
     if (operatorValid) {
-      this.setCredential('operator', 'OPERATOR', operatorPass);
+      this.setCredential('operator', 'OPERATOR', operatorPass, 'Operations Supervisor');
     }
     if (viewerValid) {
-      this.setCredential('viewer', 'VIEWER', viewerPass);
+      this.setCredential('viewer', 'VIEWER', viewerPass, 'Operations Viewer');
     }
   }
 
-  private setCredential(username: string, role: UserRole, passcode: string) {
+  private setCredential(username: string, role: UserRole, passcode: string, displayName?: string) {
     const { salt, hashHex } = hashPasscode(passcode);
     this.credentials.set(username.toLowerCase(), {
       username,
+      displayName: displayName || username,
       role,
       salt,
       hashHex,
@@ -309,12 +313,21 @@ export class SkyAlertAuthManager {
     return this.credentials.size > 0;
   }
 
-  provisionRoleAccount(username: string, role: 'OPERATOR' | 'VIEWER', passcode: string) {
+  provisionRoleAccount(username: string, role: 'OPERATOR' | 'VIEWER', passcode: string, displayName?: string) {
     const cleanUser = username.trim().toLowerCase();
     if (cleanUser === 'admin') {
       throw new Error('Cannot overwrite reserved admin username.');
     }
-    this.setCredential(cleanUser, role, passcode);
+    this.setCredential(cleanUser, role, passcode, displayName || cleanUser);
+  }
+
+  isPasscodeInUse(passcode: string): boolean {
+    for (const cred of this.credentials.values()) {
+      if (verifyPasscodeHash(passcode, cred.salt, cred.hashHex)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   authenticate(passcode: string, username?: string): (AuthenticatedUser & { token: string }) | null {
@@ -337,18 +350,25 @@ export class SkyAlertAuthManager {
 
     if (!matched) return null;
 
-    return this.issueSession(matched.username, matched.role);
+    return this.issueSession(matched.username, matched.role, undefined, matched.displayName);
   }
 
-  issueSession(username: string, role: UserRole, customTtlMs?: number): AuthenticatedUser & { token: string } {
+  issueSession(
+    username: string,
+    role: UserRole,
+    customTtlMs?: number,
+    displayName?: string
+  ): AuthenticatedUser & { token: string } {
     const jti = crypto.randomUUID();
     const now = Date.now();
     const expiresAtMs = now + (customTtlMs ?? this.sessionTtlMs);
     const expiresAt = new Date(expiresAtMs).toISOString();
+    const effectiveDisplayName = displayName?.trim() || username;
 
     this.sessions.set(jti, {
       jti,
       username,
+      displayName: effectiveDisplayName,
       role,
       expiresAtMs,
       revoked: false,
@@ -357,6 +377,7 @@ export class SkyAlertAuthManager {
     const payloadObj = {
       jti,
       sub: username,
+      name: effectiveDisplayName,
       role,
       iat: Math.floor(now / 1000),
       exp: Math.floor(expiresAtMs / 1000),
@@ -370,6 +391,7 @@ export class SkyAlertAuthManager {
     return {
       jti,
       username,
+      displayName: effectiveDisplayName,
       role,
       expiresAt,
       token: `${payloadB64}.${sigB64}`,
@@ -421,6 +443,7 @@ export class SkyAlertAuthManager {
     return {
       jti: session.jti,
       username: session.username,
+      displayName: session.displayName,
       role: session.role,
       expiresAt: new Date(session.expiresAtMs).toISOString(),
     };
@@ -442,6 +465,19 @@ export class SkyAlertAuthManager {
       rec.revoked = true;
       this.sessions.delete(jti);
     }
+  }
+
+  revokeSessionsForUser(username: string): string[] {
+    const target = username.trim().toLowerCase();
+    const revokedJtis: string[] = [];
+    for (const [jti, rec] of this.sessions.entries()) {
+      if (rec.username.trim().toLowerCase() === target) {
+        rec.revoked = true;
+        this.sessions.delete(jti);
+        revokedJtis.push(jti);
+      }
+    }
+    return revokedJtis;
   }
 
   // Test helper to force-expire a session cleanly without waiting 8 hours
@@ -504,11 +540,42 @@ function extractHostnameFromHostHeader(hostHeader: string): string | null {
   }
 }
 
+function deriveCloudRunSiblingOrigins(parsedAppUrl: URL | null): {
+  exactSiblings: Set<string>;
+  projectRegionSuffix: string | null;
+} {
+  const exactSiblings = new Set<string>();
+  let projectRegionSuffix: string | null = null;
+  if (!parsedAppUrl || parsedAppUrl.protocol !== 'https:') {
+    return { exactSiblings, projectRegionSuffix };
+  }
+
+  const host = parsedAppUrl.hostname.toLowerCase();
+  const aisMatch = host.match(/^ais-(dev|pre)-([a-z0-9-]+)\.([a-z0-9-]+)\.run\.app$/);
+  if (aisMatch) {
+    const [, , idAndProject, region] = aisMatch;
+    const portSuffix = parsedAppUrl.port ? `:${parsedAppUrl.port}` : '';
+    exactSiblings.add(`https://ais-dev-${idAndProject}.${region}.run.app${portSuffix}`);
+    exactSiblings.add(`https://ais-pre-${idAndProject}.${region}.run.app${portSuffix}`);
+  }
+
+  const gcpSuffixMatch = host.match(/-(\d+\.[a-z0-9-]+\.run\.app)$/);
+  if (gcpSuffixMatch) {
+    projectRegionSuffix = `-${gcpSuffixMatch[1]}`;
+  }
+
+  return { exactSiblings, projectRegionSuffix };
+}
+
 export function createOriginAndCsrfValidator(options: OriginCsrfOptions) {
   const configuredAppUrl = (options.appUrl ?? process.env.APP_URL ?? '').trim();
   const parsedAppUrl =
     configuredAppUrl && configuredAppUrl !== 'MY_APP_URL' ? isValidHttpUrl(configuredAppUrl) : null;
   const explicitTrustedOrigins = parseTrustedOrigins(options.trustedOrigins);
+  const { exactSiblings, projectRegionSuffix } = deriveCloudRunSiblingOrigins(parsedAppUrl);
+  const runningInCloudRun = Boolean(
+    process.env.K_SERVICE || process.env.CLOUD_RUN_TIMEOUT_SECONDS
+  );
 
   return function validateOriginAndCsrf(req: Request, res: Response, next: NextFunction) {
     const method = req.method.toUpperCase();
@@ -544,36 +611,44 @@ export function createOriginAndCsrfValidator(options: OriginCsrfOptions) {
       allowedOrigins.add(parsedAppUrl.origin.toLowerCase());
     }
 
-    // In production, enforce ONLY the canonical APP_URL origin strictly (no Host, X-Forwarded-Host,
-    // loopback exceptions, or SKYALERT_TRUSTED_ORIGINS overrides).
-    // In non-production, allow configured APP_URL, explicitly allowlisted SKYALERT_TRUSTED_ORIGINS,
-    // and loopback hosts (localhost / 127.0.0.1 / ::1) matching Host (or X-Forwarded-Host when trustProxyEnabled),
-    // without downgrading an HTTPS APP_URL on that same loopback host.
-    if (!options.isProduction) {
+    const fwdHost = options.trustProxyEnabled
+      ? req.headers['x-forwarded-host']?.toString().split(',')[0].trim()
+      : undefined;
+    const host = (fwdHost || req.headers.host || '').toString().split(',')[0].trim();
+    const hostName = host ? extractHostnameFromHostHeader(host) : null;
+
+    // Allow paired AI Studio dev/shared origins for the exact same applet deployment
+    for (const sibling of exactSiblings) {
+      allowedOrigins.add(sibling);
+    }
+
+    if (options.isProduction) {
+      // Allow same-origin HTTPS Cloud Run host belonging to the same GCP project+region suffix
+      // or deployed directly on Cloud Run when APP_URL is unset/placeholder
+      if (originUrl.protocol === 'https:' && hostName && originUrl.hostname.toLowerCase() === hostName) {
+        if (projectRegionSuffix && hostName.endsWith(projectRegionSuffix)) {
+          allowedOrigins.add(requestOrigin);
+        } else if (!parsedAppUrl && runningInCloudRun && hostName.endsWith('.run.app')) {
+          allowedOrigins.add(requestOrigin);
+        }
+      }
+    } else {
       for (const trustedOrigin of explicitTrustedOrigins) {
         allowedOrigins.add(trustedOrigin);
       }
 
-      const fwdHost = options.trustProxyEnabled
-        ? req.headers['x-forwarded-host']?.toString().split(',')[0].trim()
-        : undefined;
-      const host = (fwdHost || req.headers.host || '').toString().split(',')[0].trim();
-
-      if (host) {
-        const hostName = extractHostnameFromHostHeader(host);
-        if (hostName && isLoopbackHost(hostName)) {
-          const loopbackHttp = isValidHttpUrl(`http://${host}`);
-          const loopbackHttps = isValidHttpUrl(`https://${host}`);
-          if (loopbackHttps) {
-            allowedOrigins.add(loopbackHttps.origin.toLowerCase());
-          }
-          if (loopbackHttp) {
-            const isDowngradeOfAppUrlHost =
-              parsedAppUrl?.protocol === 'https:' &&
-              parsedAppUrl.origin.toLowerCase() === `https://${loopbackHttp.host.toLowerCase()}`;
-            if (!isDowngradeOfAppUrlHost) {
-              allowedOrigins.add(loopbackHttp.origin.toLowerCase());
-            }
+      if (host && hostName && isLoopbackHost(hostName)) {
+        const loopbackHttp = isValidHttpUrl(`http://${host}`);
+        const loopbackHttps = isValidHttpUrl(`https://${host}`);
+        if (loopbackHttps) {
+          allowedOrigins.add(loopbackHttps.origin.toLowerCase());
+        }
+        if (loopbackHttp) {
+          const isDowngradeOfAppUrlHost =
+            parsedAppUrl?.protocol === 'https:' &&
+            parsedAppUrl.origin.toLowerCase() === `https://${loopbackHttp.host.toLowerCase()}`;
+          if (!isDowngradeOfAppUrlHost) {
+            allowedOrigins.add(loopbackHttp.origin.toLowerCase());
           }
         }
       }

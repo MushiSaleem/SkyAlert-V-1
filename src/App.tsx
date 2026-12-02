@@ -8,8 +8,10 @@ import {
   EmailDispatchReceipt,
   IngestedNewsItem,
   InternalBroadcast,
+  OpsUserAccount,
   PublicSystemDaemonConfig,
   SystemDaemonStats,
+  UserRole,
   WallboardPayload,
   WhatsAppDispatchReceipt,
 } from './types/alert';
@@ -20,9 +22,9 @@ import { NewsStreamView } from './components/NewsStreamView';
 import { WallboardView } from './components/WallboardView';
 import { BroadcastManagementPanel } from './components/BroadcastManagementPanel';
 import { DepartmentResponsePanel } from './components/DepartmentResponsePanel';
+import { UserManagementPanel } from './components/UserManagementPanel';
 import { TeamsChannelConfigModal } from './components/TeamsChannelConfigModal';
 import { TeamsCardPreviewModal } from './components/TeamsCardPreviewModal';
-import { IngestNewsModal } from './components/IngestNewsModal';
 import { TeamsConnectionBanner } from './components/TeamsConnectionBanner';
 import { soundEngine } from './utils/audioAlert';
 import { parseAuthLoginResponse } from './utils/authClient';
@@ -47,6 +49,8 @@ import {
   ChevronUp,
   Radio,
   Sliders,
+  Monitor,
+  Users,
 } from 'lucide-react';
 
 type AppRoute = '/' | '/wallboard';
@@ -68,7 +72,7 @@ const INITIAL_PUBLIC_CONFIG: PublicSystemDaemonConfig = {
   autoDispatchEmail: false,
   systemArmed: true,
   pollingIntervalSeconds: 20,
-  minSeverity: 'MEDIUM',
+  minSeverity: 'HIGH',
   minFlightImpact: 40,
   soundAlertEnabled:
     typeof window !== 'undefined' ? localStorage.getItem('skyalert_sound_enabled') === 'true' : false,
@@ -108,9 +112,8 @@ export default function App() {
   const [authStatusLoading, setAuthStatusLoading] = useState(true);
   const [authConfigured, setAuthConfigured] = useState(true);
 
-  // Login form state
-  const [loginUsername, setLoginUsername] = useState('');
-  const [loginPasscode, setLoginPasscode] = useState('');
+  // Individual PIN login state
+  const [loginPin, setLoginPin] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -122,20 +125,23 @@ export default function App() {
   const [config, setConfig] = useState<PublicSystemDaemonConfig>(INITIAL_PUBLIC_CONFIG);
   const [stats, setStats] = useState<SystemDaemonStats>(INITIAL_STATS);
 
-  // Read-only Wallboard state (/wallboard)
+  // Read-only Wallboard state (/wallboard — accessible without login)
   const [wallboardPayload, setWallboardPayload] = useState<WallboardPayload | null>(null);
   const [wallboardLoading, setWallboardLoading] = useState(false);
   const [wallboardError, setWallboardError] = useState<string | null>(null);
   const [lastWallboardSyncAt, setLastWallboardSyncAt] = useState<string | null>(null);
 
-  // Stage 2C: Internal Broadcast Management & Department Response state (console only)
-  const [consoleTab, setConsoleTab] = useState<'DISRUPTIONS' | 'BROADCASTS' | 'DEPARTMENT_RESPONSE'>(
-    'DISRUPTIONS'
-  );
+  // Console workspace & Admin User/PIN management state
+  const [consoleTab, setConsoleTab] = useState<
+    'DISRUPTIONS' | 'BROADCASTS' | 'DEPARTMENT_RESPONSE' | 'USERS'
+  >('DISRUPTIONS');
   const [departments, setDepartments] = useState<DepartmentGroup[]>([]);
   const [broadcasts, setBroadcasts] = useState<InternalBroadcast[]>([]);
   const [broadcastLoading, setBroadcastLoading] = useState(false);
   const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  const [opsUsers, setOpsUsers] = useState<OpsUserAccount[]>([]);
+  const [opsUsersLoading, setOpsUsersLoading] = useState(false);
+  const [opsUsersError, setOpsUsersError] = useState<string | null>(null);
   const [preselectedBroadcastIncidentId, setPreselectedBroadcastIncidentId] = useState<string | null>(
     null
   );
@@ -144,7 +150,6 @@ export default function App() {
   const [selectedItem, setSelectedItem] = useState<IngestedNewsItem | null>(null);
   const [previewItem, setPreviewItem] = useState<IngestedNewsItem | null>(null);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
-  const [isIngestModalOpen, setIsIngestModalOpen] = useState(false);
   const [isDispatching, setIsDispatching] = useState<string | null>(null);
   const [isDispatchingWhatsApp, setIsDispatchingWhatsApp] = useState<string | null>(null);
   const [isDispatchingEmail, setIsDispatchingEmail] = useState<string | null>(null);
@@ -239,19 +244,17 @@ export default function App() {
     setAuthToken(null);
     setCurrentUser(null);
     setNewsItems([]);
-    setWallboardPayload(null);
-    setWallboardError(null);
-    setLastWallboardSyncAt(null);
-    setWallboardLoading(false);
     setDepartments([]);
     setBroadcasts([]);
     setBroadcastError(null);
     setBroadcastLoading(false);
+    setOpsUsers([]);
+    setOpsUsersError(null);
+    setOpsUsersLoading(false);
     setConsoleTab('DISRUPTIONS');
     setSelectedItem(null);
     setPreviewItem(null);
     setIsConfigModalOpen(false);
-    setIsIngestModalOpen(false);
     refreshAuthStatus();
   }, [refreshAuthStatus]);
 
@@ -288,20 +291,13 @@ export default function App() {
     e.preventDefault();
     setAuthError(null);
 
-    if (!loginPasscode) {
-      setAuthError('Passcode is required.');
+    if (!loginPin) {
+      setAuthError('Individual PIN is required.');
       return;
     }
 
     setAuthSubmitting(true);
     try {
-      const payload: { username?: string; passcode: string } = {
-        passcode: loginPasscode,
-      };
-      if (loginUsername.trim()) {
-        payload.username = loginUsername.trim();
-      }
-
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: {
@@ -309,7 +305,7 @@ export default function App() {
           'Content-Type': 'application/json',
           'X-Requested-With': 'SkyAlert-UI',
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ pin: loginPin }),
       });
 
       const outcome = await parseAuthLoginResponse(res);
@@ -320,7 +316,7 @@ export default function App() {
 
       setAuthToken(outcome.token);
       setCurrentUser(outcome.user);
-      setLoginPasscode('');
+      setLoginPin('');
     } catch {
       setAuthError('Unable to reach authentication service.');
     } finally {
@@ -340,12 +336,13 @@ export default function App() {
 
   const fetchWallboard = useCallback(
     async (showLoadingIndicator = false) => {
-      if (!authToken) return;
       if (showLoadingIndicator) {
         setWallboardLoading(true);
       }
       try {
-        const res = await apiFetch('/api/wallboard');
+        const res = authToken
+          ? await apiFetch('/api/wallboard')
+          : await fetch('/api/wallboard', { headers: { Accept: 'application/json' } });
         const data = await res.json().catch(() => null);
         if (!res.ok) {
           setWallboardError(
@@ -371,6 +368,42 @@ export default function App() {
       }
     },
     [authToken, apiFetch]
+  );
+
+  // Anonymous read-only auto-refresh when viewing /wallboard without signing in
+  useEffect(() => {
+    if (routePath !== '/wallboard' || authToken) return;
+    void fetchWallboard(true);
+    const timer = setInterval(() => {
+      void fetchWallboard(false);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [routePath, authToken, fetchWallboard]);
+
+  const fetchOpsUsers = useCallback(
+    async (showLoading = false) => {
+      if (!authToken || currentUser?.role !== 'ADMIN') return;
+      if (showLoading) setOpsUsersLoading(true);
+      try {
+        const res = await apiFetch('/api/users');
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setOpsUsersError(data.error || `Failed to load user directory (HTTP ${res.status}).`);
+          return;
+        }
+        if (Array.isArray(data.users)) {
+          setOpsUsers(data.users);
+        }
+        setOpsUsersError(null);
+      } catch (err: unknown) {
+        setOpsUsersError(
+          err instanceof Error ? err.message : 'Unable to reach user management service.'
+        );
+      } finally {
+        if (showLoading) setOpsUsersLoading(false);
+      }
+    },
+    [authToken, currentUser?.role, apiFetch]
   );
 
   const fetchBroadcastData = useCallback(
@@ -632,6 +665,9 @@ export default function App() {
     } else {
       fetchSystemManually();
       void fetchBroadcastData(true);
+      if (currentUser?.role === 'ADMIN') {
+        void fetchOpsUsers(true);
+      }
     }
 
     return () => {
@@ -640,7 +676,17 @@ export default function App() {
       if (pollInterval) clearInterval(pollInterval);
       if (wallboardRefreshInterval) clearInterval(wallboardRefreshInterval);
     };
-  }, [authToken, routePath, apiFetch, clearSession, showToast, fetchWallboard, fetchBroadcastData]);
+  }, [
+    authToken,
+    currentUser?.role,
+    routePath,
+    apiFetch,
+    clearSession,
+    showToast,
+    fetchWallboard,
+    fetchBroadcastData,
+    fetchOpsUsers,
+  ]);
 
   const handleCreateDepartment = async (payload: {
     code: string;
@@ -1009,22 +1055,48 @@ export default function App() {
     };
   };
 
-  const handleIngestNews = async (
-    headline: string,
-    summary: string,
-    source: string,
-    category: IngestedNewsItem['sourceCategory']
-  ) => {
-    const res = await apiFetch('/api/system/ingest', {
+  const handleCreateOpsUser = async (payload: {
+    userKey: string;
+    displayName: string;
+    role: UserRole;
+    pin: string;
+  }) => {
+    const res = await apiFetch('/api/users', {
       method: 'POST',
-      body: JSON.stringify({ headline, summary, source, category }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.item) {
-      throw new Error(data.error || `Failed to ingest item (HTTP ${res.status})`);
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to create user (HTTP ${res.status}).`);
     }
-    setSelectedItem(data.item);
-    return data.item as IngestedNewsItem;
+    await fetchOpsUsers(false);
+  };
+
+  const handleUpdateOpsUser = async (
+    id: number,
+    payload: { displayName?: string; role?: UserRole; isActive?: boolean }
+  ) => {
+    const res = await apiFetch(`/api/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to update user (HTTP ${res.status}).`);
+    }
+    await fetchOpsUsers(false);
+  };
+
+  const handleResetOpsUserPin = async (id: number, pin: string) => {
+    const res = await apiFetch(`/api/users/${id}/reset-pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Failed to reset PIN (HTTP ${res.status}).`);
+    }
+    await fetchOpsUsers(false);
   };
 
   const handleDispatchToTeams = async (itemId: string) => {
@@ -1209,7 +1281,18 @@ export default function App() {
   const operationalIncidents = useMemo(
     () =>
       newsItems
-        .filter((item) => !item.isFilteredOut && !item.isDuplicateDropped)
+        .filter((item) => {
+          if (item.isFilteredOut || item.isDuplicateDropped) return false;
+          if (item.status === 'RESOLVED') {
+            return (
+              item.severity === 'CRITICAL' ||
+              item.severity === 'HIGH' ||
+              item.previousSeverity === 'CRITICAL' ||
+              item.previousSeverity === 'HIGH'
+            );
+          }
+          return item.severity === 'CRITICAL' || item.severity === 'HIGH';
+        })
         .map(projectWallboardIncident),
     [newsItems]
   );
@@ -1242,7 +1325,26 @@ export default function App() {
     return d.toISOString().slice(11, 19) + ' UTC';
   }, [stats.lastIngestedTimestamp, newsItems]);
 
-  // Render Fail-Closed Authentication Gate when no active session exists
+  // Public Read-Only TV Wallboard (/wallboard) — No Login Required
+  if (routePath === '/wallboard') {
+    return (
+      <WallboardView
+        payload={wallboardPayload}
+        loading={wallboardLoading}
+        error={wallboardError}
+        lastClientSyncAt={lastWallboardSyncAt}
+        isAuthenticated={Boolean(authToken && currentUser)}
+        canAccessConsole={Boolean(
+          currentUser && (currentUser.role === 'ADMIN' || currentUser.role === 'OPERATOR')
+        )}
+        onRefresh={() => void fetchWallboard(true)}
+        onNavigateToConsole={() => navigateTo('/')}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  // Operations Console Authentication Gate — Individual PIN Access
   if (!authToken || !currentUser) {
     return (
       <div className="min-h-screen bg-[#070d17] text-slate-100 flex flex-col justify-between p-4 sm:p-6">
@@ -1255,23 +1357,19 @@ export default function App() {
               SkyAlert
             </h1>
             <p className="text-xs font-medium text-sky-300">
-              {routePath === '/wallboard'
-                ? 'BCD Global Operations Wallboard'
-                : 'Disruption Management System'}
+              Operations Console · Individual PIN Access
             </p>
             <p className="text-xs text-slate-400">
               {authStatusLoading
                 ? 'Checking Disruption Management System security posture...'
-                : routePath === '/wallboard'
-                ? 'Read-only operations wallboard · Viewer or operator sign-in required.'
-                : 'Global Disruption Intelligence & Management Platform · Authenticated session required.'}
+                : 'Enter your assigned supervisor or manager PIN to review automated disruption alerts and broadcasts.'}
             </p>
           </div>
 
           {authStatusLoading ? (
             <div className="flex items-center justify-center py-6 text-xs text-slate-400 gap-2">
               <RefreshCw className="w-4 h-4 animate-spin" />
-              <span>Loading SkyAlert Disruption Management System...</span>
+              <span>Loading SkyAlert Operations Console...</span>
             </div>
           ) : (
             <form onSubmit={handleAuthSubmit} className="space-y-4">
@@ -1279,34 +1377,26 @@ export default function App() {
                 <div className="p-3 rounded-lg bg-amber-950/35 border border-amber-700/60 text-xs text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   <span>
-                    Server authentication credentials are not currently configured. Contact your administrator before signing in.
+                    No active operations PINs or server passcodes are configured yet. Set{' '}
+                    <code className="font-mono text-amber-100">SKYALERT_ADMIN_PASSCODE</code> in
+                    runtime secrets (or provision an active user account) before signing in.
                   </span>
                 </div>
               )}
 
               <div>
-                <label className="block text-xs text-slate-400 mb-1">
-                  Username (Optional unless using provisioned role)
+                <label htmlFor="ops-pin-input" className="block text-xs text-slate-400 mb-1">
+                  Individual Operations PIN
                 </label>
                 <input
-                  type="text"
-                  autoComplete="username"
-                  placeholder="admin / operator / viewer"
-                  value={loginUsername}
-                  onChange={(e) => setLoginUsername(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#09101b] border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Passcode</label>
-                <input
+                  id="ops-pin-input"
                   type="password"
                   autoComplete="current-password"
-                  placeholder="Enter role passcode"
-                  value={loginPasscode}
-                  onChange={(e) => setLoginPasscode(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#09101b] border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                  autoFocus
+                  placeholder="Enter your individual PIN"
+                  value={loginPin}
+                  onChange={(e) => setLoginPin(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#09101b] border border-slate-700 font-mono text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
                 />
               </div>
 
@@ -1326,8 +1416,19 @@ export default function App() {
                 ) : (
                   <KeyRound className="w-4 h-4" />
                 )}
-                <span>Sign In to SkyAlert</span>
+                <span>Sign In with PIN</span>
               </button>
+
+              <div className="pt-2 border-t border-slate-800/80 text-center">
+                <button
+                  type="button"
+                  onClick={() => navigateTo('/wallboard')}
+                  className="w-full py-2 px-3 rounded-lg border border-slate-700 bg-[#09101b] hover:bg-slate-800/80 text-xs text-slate-200 flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Monitor className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Open Read-Only TV Wallboard (No Login)</span>
+                </button>
+              </div>
             </form>
           )}
         </div>
@@ -1336,21 +1437,6 @@ export default function App() {
           SkyAlert | Disruption Management System · Global Disruption Intelligence &amp; Management Platform · Mushtaq Saleem - BCD All Rights Reserved
         </footer>
       </div>
-    );
-  }
-
-  if (routePath === '/wallboard') {
-    return (
-      <WallboardView
-        payload={wallboardPayload}
-        loading={wallboardLoading}
-        error={wallboardError}
-        lastClientSyncAt={lastWallboardSyncAt}
-        canAccessConsole={currentUser.role === 'ADMIN' || currentUser.role === 'OPERATOR'}
-        onRefresh={() => void fetchWallboard(true)}
-        onNavigateToConsole={() => navigateTo('/')}
-        onLogout={handleLogout}
-      />
     );
   }
 
@@ -1368,7 +1454,6 @@ export default function App() {
         onTriggerPoll={handleTriggerPoll}
         onFetchLiveFeeds={handleFetchLiveFeeds}
         onOpenConfigModal={() => setIsConfigModalOpen(true)}
-        onOpenIngestModal={() => setIsIngestModalOpen(true)}
         onResetSystem={handleResetSystem}
         onLogout={handleLogout}
         onOpenWallboard={() => navigateTo('/wallboard')}
@@ -1470,6 +1555,24 @@ export default function App() {
                 {pendingDeptAckCount}
               </span>
             </button>
+
+            {currentUser.role === 'ADMIN' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setConsoleTab('USERS');
+                  void fetchOpsUsers(true);
+                }}
+                className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-2 border transition-colors ${
+                  consoleTab === 'USERS'
+                    ? 'bg-slate-100 text-slate-950 border-slate-100 font-semibold'
+                    : 'bg-[#0d1523] hover:bg-[#131e31] text-slate-300 border-slate-800'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Users &amp; PINs</span>
+              </button>
+            )}
           </div>
 
           <div className="hidden md:flex items-center gap-2 text-xs font-mono tabular-nums text-slate-400">
@@ -1478,7 +1581,18 @@ export default function App() {
           </div>
         </nav>
 
-        {consoleTab === 'BROADCASTS' ? (
+        {consoleTab === 'USERS' && currentUser.role === 'ADMIN' ? (
+          <UserManagementPanel
+            users={opsUsers}
+            currentUsername={currentUser.username}
+            loading={opsUsersLoading}
+            error={opsUsersError}
+            onRefresh={() => fetchOpsUsers(true)}
+            onCreateUser={handleCreateOpsUser}
+            onUpdateUser={handleUpdateOpsUser}
+            onResetPin={handleResetOpsUserPin}
+          />
+        ) : consoleTab === 'BROADCASTS' ? (
           <BroadcastManagementPanel
             userRole={currentUser.role}
             incidents={newsItems}
@@ -1668,7 +1782,7 @@ export default function App() {
                           Operations Stable
                         </div>
                         <p className="text-xs text-slate-300">
-                          No active Critical, High, or Medium disruptions require management action.
+                          No active Critical or High disruptions require management action.
                         </p>
                       </div>
                     ) : (
@@ -1923,12 +2037,6 @@ export default function App() {
         onClose={() => setPreviewItem(null)}
         onDispatchToTeams={handleDispatchToTeams}
         isDispatching={isDispatching === previewItem?.id}
-      />
-
-      <IngestNewsModal
-        isOpen={isIngestModalOpen}
-        onClose={() => setIsIngestModalOpen(false)}
-        onIngestNews={handleIngestNews}
       />
     </div>
   );

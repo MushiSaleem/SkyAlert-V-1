@@ -163,15 +163,30 @@ export const TeamsCardPreviewModal: React.FC<TeamsCardPreviewModalProps> = ({
                 <div className="grid grid-cols-2 gap-y-2 gap-x-4">
                   <div>
                     <span className="text-slate-400 block text-[10px]">Delayed Flights:</span>
-                    <strong className="text-amber-400 font-mono">{item.estimatedDelayedFlights.toLocaleString()} flights</strong>
+                    <strong className="text-amber-400 font-mono">
+                      {item.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+                      item.telemetrySource === 'HEADLINE_REPORTED'
+                        ? `${item.estimatedDelayedFlights.toLocaleString()} flights`
+                        : 'Not yet verified'}
+                    </strong>
                   </div>
                   <div>
                     <span className="text-slate-400 block text-[10px]">Cancellations:</span>
-                    <strong className="text-red-400 font-mono">{item.estimatedCancelledFlights.toLocaleString()} flights</strong>
+                    <strong className="text-red-400 font-mono">
+                      {item.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+                      item.telemetrySource === 'HEADLINE_REPORTED'
+                        ? `${item.estimatedCancelledFlights.toLocaleString()} flights`
+                        : 'Not yet verified'}
+                    </strong>
                   </div>
                   <div>
                     <span className="text-slate-400 block text-[10px]">Average Delay:</span>
-                    <strong className="text-cyan-300 font-mono">+{item.avgDelayMinutes} mins</strong>
+                    <strong className="text-cyan-300 font-mono">
+                      {item.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+                      item.telemetrySource === 'HEADLINE_REPORTED'
+                        ? `+${item.avgDelayMinutes} mins`
+                        : 'Not yet verified'}
+                    </strong>
                   </div>
                   <div>
                     <span className="text-slate-400 block text-[10px]">Impacted Hubs:</span>

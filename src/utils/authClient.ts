@@ -26,7 +26,7 @@ export async function parseAuthLoginResponse(res: Response): Promise<ParsedLogin
   let data: {
     ok?: boolean;
     token?: unknown;
-    user?: { username?: unknown; role?: unknown; expiresAt?: unknown };
+    user?: { username?: unknown; displayName?: unknown; role?: unknown; expiresAt?: unknown };
     error?: unknown;
   };
   try {
@@ -69,6 +69,9 @@ export async function parseAuthLoginResponse(res: Response): Promise<ParsedLogin
     token: data.token,
     user: {
       username: data.user!.username as string,
+      ...(typeof data.user!.displayName === 'string' && data.user!.displayName.trim()
+        ? { displayName: data.user!.displayName.trim() }
+        : {}),
       role: data.user!.role as AuthSessionUser['role'],
       expiresAt: data.user!.expiresAt as string,
     },

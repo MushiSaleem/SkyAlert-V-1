@@ -29,6 +29,7 @@ import {
   Megaphone,
   MapPin,
   Clock,
+  UserCheck,
 } from 'lucide-react';
 import { formatWhatsAppNotification } from '../utils/notificationFormatters';
 import {
@@ -429,7 +430,7 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
             const disruptionType = formatDisruptionType(item.sourceCategory);
             const linkedBroadcasts = broadcastsByIncidentId.get(item.id) || [];
             const activeBroadcast = linkedBroadcasts.find((b) => b.status === 'PUBLISHED') || linkedBroadcasts[0] || null;
-            const lastUpdatedTs = formatUtcShort(item.resolvedAt || item.ingestedAt || item.publishedAt);
+            const lastUpdatedTs = formatUtcShort(item.resolvedAt || item.lastVerifiedAt || item.ingestedAt || item.publishedAt);
 
             return (
               <article
@@ -575,10 +576,15 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
 
                     <div>
                       <dt className="text-[11px] text-slate-400">Source &amp; Verification Confidence</dt>
-                      <dd className="mt-0.5 text-slate-200 flex items-center gap-1.5 truncate" title={`${item.source} — ${verificationConfidence}`}>
+                      <dd
+                        className="mt-0.5 text-slate-200 flex items-center gap-1.5 truncate"
+                        title={`${(item.verifiedBy && item.verifiedBy.length > 0 ? item.verifiedBy : [item.source]).join(' · ')} — ${verificationConfidence}`}
+                      >
                         {getSourceIcon(item.sourceCategory)}
                         <span className="truncate">
-                          {item.source} · {verificationConfidence}
+                          {item.verifiedBy && item.verifiedBy.length > 1
+                            ? `${item.verifiedBy.join(' + ')} · ${verificationConfidence}`
+                            : `${item.source} · ${verificationConfidence}`}
                         </span>
                       </dd>
                     </div>
@@ -660,6 +666,44 @@ export const NewsStreamView: React.FC<NewsStreamViewProps> = ({
                               Issue Instruction
                             </button>
                           )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Row 5b: Lifecycle Attribution & Audit Trail */}
+                  {(item.createdBy || item.updatedBy || item.resolvedBy || (item.auditHistory && item.auditHistory.length > 0)) && (
+                    <div
+                      className="rounded-lg border border-slate-800/80 bg-[#080f1c] px-3 py-2 text-[11px] text-slate-400 space-y-1.5"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {(item.createdBy || item.updatedBy || item.resolvedBy) && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono">
+                          <span className="inline-flex items-center gap-1 text-slate-300">
+                            <UserCheck className="w-3 h-3 text-sky-400 shrink-0" />
+                            <span>
+                              {item.createdBy
+                                ? `Recorded: ${item.createdByDisplayName || item.createdBy}`
+                                : `Updated: ${item.updatedByDisplayName || item.updatedBy}`}
+                            </span>
+                          </span>
+                          {item.updatedBy && item.createdBy && (
+                            <span>
+                              Last transition: {item.updatedByDisplayName || item.updatedBy}
+                            </span>
+                          )}
+                          {item.resolvedBy && (
+                            <span className="text-emerald-300">
+                              Resolved by: {item.resolvedByDisplayName || item.resolvedBy}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {item.auditHistory && item.auditHistory.length > 0 && (
+                        <div className="text-[10px] font-mono text-slate-400 truncate">
+                          Latest audit: {item.auditHistory[item.auditHistory.length - 1].action} ·{' '}
+                          {item.auditHistory[item.auditHistory.length - 1].actorDisplayName} ·{' '}
+                          {formatUtcShort(item.auditHistory[item.auditHistory.length - 1].timestamp)}
                         </div>
                       )}
                     </div>

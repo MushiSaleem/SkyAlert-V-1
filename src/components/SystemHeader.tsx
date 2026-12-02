@@ -2,7 +2,6 @@ import React from 'react';
 import { AuthSessionUser, PublicSystemDaemonConfig, SystemDaemonStats } from '../types/alert';
 import {
   Sliders,
-  Plus,
   RotateCcw,
   RefreshCw,
   Power,
@@ -25,7 +24,7 @@ interface SystemHeaderProps {
   onTriggerPoll: () => void;
   onFetchLiveFeeds: () => void;
   onOpenConfigModal: () => void;
-  onOpenIngestModal: () => void;
+  onOpenIngestModal?: () => void;
   onResetSystem: () => void;
   onLogout: () => void;
   onOpenWallboard?: () => void;
@@ -41,7 +40,6 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
   onTriggerPoll,
   onFetchLiveFeeds,
   onOpenConfigModal,
-  onOpenIngestModal,
   onResetSystem,
   onLogout,
   onOpenWallboard,
@@ -80,9 +78,11 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           <div
             className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0e1726] border border-slate-800 text-xs font-mono text-slate-300"
-            title={`Signed in as ${currentUser.username} (${currentUser.role})`}
+            title={`Signed in as ${currentUser.displayName || currentUser.username} (@${currentUser.username}, ${currentUser.role})`}
           >
-            <span className="text-slate-200">{currentUser.username}</span>
+            <span className="text-slate-200">
+              {currentUser.displayName || currentUser.username}
+            </span>
             <span className="text-sky-300 font-semibold">{currentUser.role}</span>
           </div>
 
@@ -120,16 +120,6 @@ export const SystemHeader: React.FC<SystemHeaderProps> = ({
               >
                 <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isPolling ? 'animate-spin text-slate-300' : ''}`} />
                 <span className="hidden md:inline">Poll Now</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenIngestModal}
-                className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-white text-slate-950 font-semibold text-xs transition-colors flex items-center gap-1.5 whitespace-nowrap"
-                title="Manually ingest an unverified disruption report"
-              >
-                <Plus className="w-3.5 h-3.5 shrink-0" />
-                <span>Ingest Alert</span>
               </button>
             </>
           )}

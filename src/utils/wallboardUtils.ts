@@ -363,7 +363,7 @@ export function projectWallboardIncident(item: IngestedNewsItem): WallboardIncid
 
   const lastVerifiedAt =
     verificationState === 'CONFIRMED' || verificationState === 'RESOLVED'
-      ? item.resolvedAt || item.ingestedAt
+      ? item.resolvedAt || item.lastVerifiedAt || item.ingestedAt
       : null;
 
   return {

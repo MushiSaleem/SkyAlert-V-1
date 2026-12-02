@@ -318,7 +318,7 @@ describe('Stage 2B Wallboard API Security, RBAC & Freshness Integration', () => 
     return created;
   }
 
-  it('enforces auth fail-closed on /api/wallboard, permits VIEWER+, revokes on logout, and strips config/secrets/dispatch receipts', async () => {
+  it('exposes /api/wallboard read-only without login, strips secrets/config/audit/receipts, and keeps /api/system, /api/stream, and writes protected', async () => {
     const { app } = buildTestApp({
       outboundRequestFn: vi.fn(async () => ({
         ok: true,
@@ -328,7 +328,13 @@ describe('Stage 2B Wallboard API Security, RBAC & Freshness Integration', () => 
     });
 
     const unauthRes = await request(app).get('/api/wallboard');
-    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.status).toBe(200);
+    expect(Array.isArray(unauthRes.body.incidents)).toBe(true);
+
+    // Protected console, stream, and mutations remain fail-closed unauthenticated
+    expect((await request(app).get('/api/system')).status).toBe(401);
+    expect((await request(app).get('/api/stream')).status).toBe(401);
+    expect((await postWithCsrf(request(app), '/api/system/ingest').send({ headline: 'Test' })).status).toBe(401);
 
     const adminToken = await loginAs(app, ADMIN_PASS, 'admin');
     const opToken = await loginAs(app, OP_PASS, 'operator');
@@ -359,13 +365,11 @@ describe('Stage 2B Wallboard API Security, RBAC & Freshness Integration', () => 
     expect(ingestNoise.status).toBe(200);
     expect(ingestNoise.body.item.isFilteredOut).toBe(true);
 
-    // VIEWER can access /api/wallboard read-only
-    const viewerRes = await request(app)
-      .get('/api/wallboard')
-      .set('Authorization', `Bearer ${viewerToken}`);
-    expect(viewerRes.status).toBe(200);
+    // Anonymous /api/wallboard read-only access receives operational incident without leaking secrets/audit/notes
+    const anonWallboardRes = await request(app).get('/api/wallboard');
+    expect(anonWallboardRes.status).toBe(200);
 
-    const payload = viewerRes.body as WallboardPayload;
+    const payload = anonWallboardRes.body as WallboardPayload;
     expect(payload.systemArmed).toBe(true);
     expect(Array.isArray(payload.incidents)).toBe(true);
     expect(payload.incidents).toHaveLength(1);
@@ -374,7 +378,7 @@ describe('Stage 2B Wallboard API Security, RBAC & Freshness Integration', () => 
     expect(payload.incidents[0].delayCancellationSummary).toBe('Not yet verified');
     expect(payload.incidents[0].affectedAirlines).toEqual(['Cathay Pacific']);
 
-    // Verify strict absence of config, secrets, or internal fields
+    // Verify strict absence of config, secrets, operator identities, or internal fields
     const rawJson = JSON.stringify(payload);
     expect(rawJson).not.toContain('webhook.office.com');
     expect(rawJson).not.toContain('+14155550199');
@@ -383,14 +387,16 @@ describe('Stage 2B Wallboard API Security, RBAC & Freshness Integration', () => 
     expect(rawJson).not.toContain('emailDispatch');
     expect(rawJson).not.toContain('filterReason');
     expect(rawJson).not.toContain('priorityScore');
+    expect(rawJson).not.toContain('auditHistory');
+    expect(rawJson).not.toContain('createdBy');
     expect((payload as unknown as Record<string, unknown>).config).toBeUndefined();
 
-    // Logout immediately revokes viewer token for /api/wallboard
+    // Logout immediately revokes viewer token for protected routes (/api/system)
     const logoutRes = await postWithCsrf(request(app), '/api/auth/logout', viewerToken).send({});
     expect(logoutRes.status).toBe(200);
 
     const afterLogout = await request(app)
-      .get('/api/wallboard')
+      .get('/api/system')
       .set('Authorization', `Bearer ${viewerToken}`);
     expect(afterLogout.status).toBe(401);
   });

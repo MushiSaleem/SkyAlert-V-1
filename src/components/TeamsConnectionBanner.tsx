@@ -726,7 +726,11 @@ export const TeamsConnectionBanner: React.FC<TeamsConnectionBannerProps> = ({
                     {latestItem ? `[${latestItem.severity}] ${latestItem.headline}` : 'No active incident'}
                   </div>
                   <div className="text-[11px] text-slate-300">
-                    Delayed Flights: ~{latestItem?.estimatedDelayedFlights?.toLocaleString() ?? 0} · Average Delay: +{latestItem?.avgDelayMinutes ?? 0} mins
+                    {latestItem &&
+                    (latestItem.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+                      latestItem.telemetrySource === 'HEADLINE_REPORTED')
+                      ? `Delayed Flights: ${latestItem.estimatedDelayedFlights.toLocaleString()} · Average Delay: +${latestItem.avgDelayMinutes} mins`
+                      : 'Delayed Flights: Not yet verified · Average Delay: Not yet verified'}
                   </div>
                   <div className="text-[10px] text-slate-400">
                     Directive: {latestItem?.recommendedAction || 'Monitor ATC flow restrictions.'}
@@ -735,7 +739,7 @@ export const TeamsConnectionBanner: React.FC<TeamsConnectionBannerProps> = ({
               </div>
 
               <div className="mt-3 pt-2 border-t border-white/[0.06] text-[11px] text-slate-400">
-                <span>Filter Rule: Only Medium, High, and Critical alerts are dispatched.</span>
+                <span>Filter Rule: High and Critical incidents active by default (configurable in Threshold Settings).</span>
               </div>
             </div>
           </div>

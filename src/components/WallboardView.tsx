@@ -6,6 +6,7 @@ import {
   Minimize2,
   RefreshCw,
   ShieldAlert,
+  LogIn,
   LogOut,
   SlidersHorizontal,
   Megaphone,
@@ -31,6 +32,7 @@ interface WallboardViewProps {
   error: string | null;
   lastClientSyncAt: string | null;
   canAccessConsole: boolean;
+  isAuthenticated?: boolean;
   onRefresh: () => void;
   onNavigateToConsole: () => void;
   onLogout: () => void;
@@ -136,6 +138,7 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
   error,
   lastClientSyncAt,
   canAccessConsole,
+  isAuthenticated = true,
   onRefresh,
   onNavigateToConsole,
   onLogout,
@@ -206,6 +209,7 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
         impactedAirports: inc.affectedAirports.map((a) => a.code),
         estimatedDelayedFlights: inc.estimatedDelayedFlights ?? 0,
         estimatedCancelledFlights: inc.estimatedCancelledFlights ?? 0,
+        telemetrySource: inc.delayCancellationVerified ? 'HEADLINE_REPORTED' : 'UNVERIFIED',
         incident: inc,
       })),
     [incidents]
@@ -248,7 +252,8 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
     clientSyncAgeMs !== null && !Number.isNaN(clientSyncAgeMs) && clientSyncAgeMs > 60_000;
 
   const isDataStale = Boolean(payload?.isStale || isClientSyncStale || error);
-  const hasAnyError = Boolean(error || payload?.lastScanError);
+  const degradedFeeds = payload?.degradedFeeds ?? [];
+  const hasAnyError = Boolean(error || payload?.lastScanError || degradedFeeds.length > 0);
 
   const freshnessStatus = error
     ? { label: 'SYNC ERROR', className: 'border-red-700/80 bg-red-950/60 text-red-200' }
@@ -330,7 +335,7 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
                 )}
               </button>
 
-              {canAccessConsole && (
+              {isAuthenticated && canAccessConsole && (
                 <button
                   type="button"
                   onClick={onNavigateToConsole}
@@ -341,15 +346,27 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={onLogout}
-                className="px-2.5 sm:px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0f1726] hover:bg-red-950/60 hover:border-red-800 text-slate-300 hover:text-red-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                title="Sign Out"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Sign Out</span>
-              </button>
+              {isAuthenticated ? (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="px-2.5 sm:px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0f1726] hover:bg-red-950/60 hover:border-red-800 text-slate-300 hover:text-red-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  title="Sign Out"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onNavigateToConsole}
+                  className="px-2.5 sm:px-3 py-1.5 rounded-lg border border-sky-700/70 bg-sky-950/50 hover:bg-sky-900/60 text-sky-100 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  title="Sign in with your operations PIN to open the console"
+                >
+                  <LogIn className="w-3.5 h-3.5 text-sky-300" />
+                  <span>Operations Sign In</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -376,13 +393,17 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
                     ? 'Live Feed Polling Paused'
                     : payload?.lastScanError
                     ? 'Latest Feed Scan Reported an Error'
+                    : degradedFeeds.length > 0 && !isDataStale
+                    ? 'Partial Feed Degradation Detected'
                     : 'Feed Refresh Overdue — Displaying Last Known State'}
                 </div>
                 <div className="text-xs opacity-90">
                   {error ||
                     payload?.lastScanError ||
                     fullscreenNotice ||
-                    (payload?.lastSuccessfulRefreshAt
+                    (degradedFeeds.length > 0 && !isDataStale
+                      ? `Feed issue reported for: ${degradedFeeds.join(', ')}. Active confirmed alerts remain preserved until verified clear.`
+                      : payload?.lastSuccessfulRefreshAt
                       ? `Last successful feed refresh: ${formatUtcTimestamp(payload.lastSuccessfulRefreshAt)}. Verify feed health before relying on counts.`
                       : 'No completed live feed scan has been recorded yet since server startup.')}
                 </div>
@@ -562,7 +583,7 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
                       Operations Stable
                     </div>
                     <p className="text-xs sm:text-sm text-slate-300">
-                      No active Critical, High, or Medium disruptions currently require management escalation.
+                      No active Critical or High disruptions currently require management escalation.
                     </p>
                   </div>
                 ) : (
@@ -794,7 +815,7 @@ export const WallboardView: React.FC<WallboardViewProps> = ({
                     No Active Global Disruptions
                   </h2>
                   <p className="text-sm text-slate-300 max-w-xl mx-auto">
-                    All monitored aviation hubs and airspaces are operating without active Critical, High, or Medium disruptions.
+                    All monitored aviation hubs and airspaces are operating without active Critical or High disruptions.
                   </p>
                 </>
               ) : (

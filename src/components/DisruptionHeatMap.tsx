@@ -12,6 +12,7 @@ export interface HeatMapIncident {
   impactedAirports: string[];
   estimatedDelayedFlights: number;
   estimatedCancelledFlights: number;
+  telemetrySource?: 'FLIGHTAWARE_LIVE' | 'HEADLINE_REPORTED' | 'ESTIMATED' | 'MANUAL_UNVERIFIED' | 'UNVERIFIED';
 }
 
 interface DisruptionHeatMapProps<T extends HeatMapIncident = HeatMapIncident> {
@@ -260,8 +261,15 @@ export function DisruptionHeatMap<T extends HeatMapIncident = HeatMapIncident>({
   );
 
   const activeAlerts = useMemo(
-    () => newsItems.filter((i) => i.status === 'ACTIVE' && !i.isFilteredOut && !i.isDuplicateDropped),
-    [newsItems]
+    () =>
+      newsItems.filter((i) => {
+        if (i.status !== 'ACTIVE' || i.isFilteredOut || i.isDuplicateDropped) return false;
+        if (isWallboard) {
+          return i.severity === 'CRITICAL' || i.severity === 'HIGH';
+        }
+        return true;
+      }),
+    [newsItems, isWallboard]
   );
 
   const autoResolvedAlerts = useMemo(
@@ -292,11 +300,16 @@ export function DisruptionHeatMap<T extends HeatMapIncident = HeatMapIncident>({
           topItem: null,
         };
         const isHigher = SEVERITY_RANK[item.severity] >= SEVERITY_RANK[prev.maxSeverity];
+        const hasVerifiedCounts =
+          item.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+          item.telemetrySource === 'HEADLINE_REPORTED' ||
+          item.telemetrySource === undefined;
         map.set(code, {
           maxSeverity: isHigher ? item.severity : prev.maxSeverity,
           alertCount: prev.alertCount + 1,
           resolvedCount: prev.resolvedCount,
-          totalDelayedFlights: prev.totalDelayedFlights + (item.estimatedDelayedFlights || 0),
+          totalDelayedFlights:
+            prev.totalDelayedFlights + (hasVerifiedCounts ? item.estimatedDelayedFlights || 0 : 0),
           topItem: isHigher || !prev.topItem ? item : prev.topItem,
         });
       }
@@ -342,9 +355,15 @@ export function DisruptionHeatMap<T extends HeatMapIncident = HeatMapIncident>({
         const hub = hubCoordLookup.get(ap.toUpperCase());
         if (hub) regionsHit.add(hub.region);
       }
+      const hasVerifiedCounts =
+        item.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+        item.telemetrySource === 'HEADLINE_REPORTED' ||
+        item.telemetrySource === undefined;
       for (const reg of regionsHit) {
         summary[reg].activeCount += 1;
-        summary[reg].flightsImpacted += (item.estimatedDelayedFlights || 0) + (item.estimatedCancelledFlights || 0);
+        if (hasVerifiedCounts) {
+          summary[reg].flightsImpacted += (item.estimatedDelayedFlights || 0) + (item.estimatedCancelledFlights || 0);
+        }
         if (SEVERITY_RANK[item.severity] > SEVERITY_RANK[summary[reg].maxSeverity]) {
           summary[reg].maxSeverity = item.severity;
         }

@@ -1,5 +1,44 @@
 import { IngestedNewsItem } from '../types/alert';
 
+function getHonestMetrics(item: IngestedNewsItem): {
+  hasTelemetry: boolean;
+  delayedLabel: string;
+  cancelledLabel: string;
+  avgDelayLabel: string;
+} {
+  const isVerifiedSource =
+    item.telemetrySource === 'FLIGHTAWARE_LIVE' ||
+    item.telemetrySource === 'HEADLINE_REPORTED' ||
+    (item.telemetrySource === undefined &&
+      ((item.estimatedDelayedFlights || 0) > 0 || (item.estimatedCancelledFlights || 0) > 0));
+
+  if (!isVerifiedSource) {
+    return {
+      hasTelemetry: false,
+      delayedLabel: 'Not yet verified',
+      cancelledLabel: 'Not yet verified',
+      avgDelayLabel:
+        item.avgDelayMinutes > 0 ? `+${item.avgDelayMinutes} mins` : 'Not yet verified',
+    };
+  }
+
+  return {
+    hasTelemetry: true,
+    delayedLabel:
+      item.estimatedDelayedFlights > 0
+        ? `${item.estimatedDelayedFlights.toLocaleString()} flights`
+        : 'Not yet verified',
+    cancelledLabel:
+      item.estimatedCancelledFlights > 0
+        ? `${item.estimatedCancelledFlights.toLocaleString()} flights`
+        : 'Not yet verified',
+    avgDelayLabel:
+      item.avgDelayMinutes > 0
+        ? `+${item.avgDelayMinutes} mins (~${(item.avgDelayMinutes / 60).toFixed(1)} hrs)`
+        : 'Not yet verified',
+  };
+}
+
 /**
  * Builds standard Microsoft Teams Office 365 Connector card (MessageCard).
  * Supported universally by all incoming webhooks without complex schemas.
@@ -9,6 +48,7 @@ export function buildTeamsMessageCard(item: IngestedNewsItem) {
   const isHigh = item.severity === 'HIGH';
   const themeColor = isCritical ? 'D83B01' : isHigh ? 'FF8C00' : '0078D4';
   const statusEmoji = isCritical ? '🚨' : isHigh ? '⚠️' : '⚡';
+  const metrics = getHonestMetrics(item);
 
   return {
     '@type': 'MessageCard',
@@ -22,9 +62,9 @@ export function buildTeamsMessageCard(item: IngestedNewsItem) {
         text: item.summary,
         facts: [
           { name: 'Disaster Category', value: item.sourceCategory.replace(/_/g, ' ') },
-          { name: 'Estimated Delayed Flights', value: `${item.estimatedDelayedFlights.toLocaleString()} flights` },
-          { name: 'Estimated Cancellations', value: `${item.estimatedCancelledFlights.toLocaleString()} flights` },
-          { name: 'Average Delay Ripple', value: `+${item.avgDelayMinutes} mins (~${(item.avgDelayMinutes / 60).toFixed(1)} hrs)` },
+          { name: 'Delayed Flights', value: metrics.delayedLabel },
+          { name: 'Cancellations', value: metrics.cancelledLabel },
+          { name: 'Average Delay Ripple', value: metrics.avgDelayLabel },
           { name: 'Impacted Hubs', value: item.impactedAirports.join(', ') || 'Global routing' },
           { name: 'Impacted FIRs / Corridors', value: (item.impactedFIRs.concat(item.primaryCorridors)).join(' | ') || 'Transcontinental' },
           { name: 'NOTAM / Bulletin Ref', value: item.notamCode || 'URGENT-NOTAM-ADVISORY' },
@@ -57,6 +97,7 @@ export function buildTeamsAdaptiveCard(item: IngestedNewsItem) {
   const isHigh = item.severity === 'HIGH';
   const severityColor = isCritical ? 'Attention' : isHigh ? 'Warning' : 'Accent';
   const statusEmoji = isCritical ? '🚨' : isHigh ? '⚠️' : '⚡';
+  const metrics = getHonestMetrics(item);
 
   return {
     type: 'message',
@@ -129,9 +170,9 @@ export function buildTeamsAdaptiveCard(item: IngestedNewsItem) {
               type: 'FactSet',
               spacing: 'Medium',
               facts: [
-                { title: 'Delayed Flights:', value: `${item.estimatedDelayedFlights.toLocaleString()} flights` },
-                { title: 'Cancellations:', value: `${item.estimatedCancelledFlights.toLocaleString()} flights` },
-                { title: 'Average Delay:', value: `+${item.avgDelayMinutes} mins (~${(item.avgDelayMinutes / 60).toFixed(1)} hrs)` },
+                { title: 'Delayed Flights:', value: metrics.delayedLabel },
+                { title: 'Cancellations:', value: metrics.cancelledLabel },
+                { title: 'Average Delay:', value: metrics.avgDelayLabel },
                 { title: 'Impacted Hubs:', value: item.impactedAirports.join(', ') || 'Global' },
                 { title: 'Airspace & FIRs:', value: item.impactedFIRs.join(', ') || 'Multi-region' },
                 { title: 'Key Corridors:', value: item.primaryCorridors.join(' | ') || 'Major tracks' },
@@ -163,6 +204,7 @@ export function buildTeamsAdaptiveCard(item: IngestedNewsItem) {
  */
 export function formatTeamsPlainNotification(item: IngestedNewsItem): string {
   const emoji = item.severity === 'CRITICAL' ? '🚨 [CRITICAL FLIGHT DISRUPTION]' : item.severity === 'HIGH' ? '⚠️ [HIGH FLIGHT DELAY]' : '⚡ [MEDIUM FLIGHT DISRUPTION]';
+  const metrics = getHonestMetrics(item);
 
   return (
 `${emoji}
@@ -173,9 +215,9 @@ export function formatTeamsPlainNotification(item: IngestedNewsItem): string {
 📊 Priority Score: ${item.priorityScore}/100
 
 *DISRUPTION IMPACT:*
-• ✈️ Delayed Flights: ~${item.estimatedDelayedFlights.toLocaleString()}
-• ❌ Cancellations: ~${item.estimatedCancelledFlights.toLocaleString()}
-• ⏳ Average Delay: +${item.avgDelayMinutes} mins (~${(item.avgDelayMinutes / 60).toFixed(1)} hrs)
+• ✈️ Delayed Flights: ${metrics.delayedLabel}
+• ❌ Cancellations: ${metrics.cancelledLabel}
+• ⏳ Average Delay: ${metrics.avgDelayLabel}
 • 🗺️ Impacted Hubs: ${item.impactedAirports.join(', ')}
 • 📡 Airspace & FIRs: ${item.impactedFIRs.join(', ')}
 • 🌐 Corridors: ${item.primaryCorridors.join(' | ')}
@@ -204,6 +246,7 @@ export function buildTeamsShareUrl(item: IngestedNewsItem): string {
  */
 export function formatWhatsAppNotification(item: IngestedNewsItem): string {
   const emoji = item.severity === 'CRITICAL' ? '🚨🚨 *CRITICAL FLIGHT DISASTER*' : item.severity === 'HIGH' ? '⚠️ *HIGH FLIGHT DELAY ALERT*' : '⚡ *MEDIUM DISRUPTION*';
+  const metrics = getHonestMetrics(item);
 
   return (
 `${emoji}
@@ -215,9 +258,9 @@ Priority Score: ${item.priorityScore}/100
 🕒 *Time (UTC):* ${new Date(item.ingestedAt).toUTCString()}
 
 *FLIGHT IMPACT SUMMARY:*
-• ✈️ Delayed Flights: *~${item.estimatedDelayedFlights.toLocaleString()}*
-• ❌ Cancellations: *~${item.estimatedCancelledFlights.toLocaleString()}*
-• ⏳ Average Delay: *+${item.avgDelayMinutes} mins* (~${(item.avgDelayMinutes / 60).toFixed(1)} hrs)
+• ✈️ Delayed Flights: *${metrics.delayedLabel}*
+• ❌ Cancellations: *${metrics.cancelledLabel}*
+• ⏳ Average Delay: *${metrics.avgDelayLabel}*
 
 *AFFECTED AIRSPACE & HUBS:*
 • Airports: ${item.impactedAirports.join(', ')}
@@ -267,6 +310,7 @@ export function formatEmailNotification(item: IngestedNewsItem): {
   const isCritical = item.severity === 'CRITICAL';
   const tag = isCritical ? 'CRITICAL DISASTER ALERT' : item.severity === 'HIGH' ? 'HIGH PRIORITY ADVISORY' : 'OPERATIONAL DISRUPTION ALERT';
   const color = isCritical ? '#ef4444' : item.severity === 'HIGH' ? '#f59e0b' : '#06b6d4';
+  const metrics = getHonestMetrics(item);
 
   const subject = `[${tag}] ${item.headline} (${item.impactedAirports.slice(0, 3).join('/') || 'GLOBAL'})`;
 
@@ -278,9 +322,9 @@ TIME (UTC): ${new Date(item.ingestedAt).toUTCString()}
 SOURCE: ${item.source} (${item.sourceCategory})
 
 FLIGHT DISRUPTION METRICS:
-- Estimated Delayed Flights: ~${item.estimatedDelayedFlights.toLocaleString()}
-- Cancellations: ~${item.estimatedCancelledFlights.toLocaleString()}
-- Average Delay Ripple: +${item.avgDelayMinutes} minutes
+- Delayed Flights: ${metrics.delayedLabel}
+- Cancellations: ${metrics.cancelledLabel}
+- Average Delay Ripple: ${metrics.avgDelayLabel}
 - Impacted Hubs: ${item.impactedAirports.join(', ')}
 - Impacted FIRs & Corridors: ${item.impactedFIRs.concat(item.primaryCorridors).join(' | ')}
 
@@ -296,9 +340,11 @@ Dispatched automatically by SkyAlert Company Data-Protected Line
   const safeScore = escapeHtml(item.priorityScore);
   const safeHeadline = escapeHtml(item.headline);
   const safeSummary = escapeHtml(item.summary);
-  const safeDelayed = escapeHtml(item.estimatedDelayedFlights.toLocaleString());
-  const safeCancelled = escapeHtml(item.estimatedCancelledFlights.toLocaleString());
-  const safeAvgDelay = escapeHtml(item.avgDelayMinutes);
+  const safeDelayed = escapeHtml(metrics.delayedLabel);
+  const safeCancelled = escapeHtml(metrics.cancelledLabel);
+  const safeAvgDelay = escapeHtml(
+    item.avgDelayMinutes > 0 ? `+${item.avgDelayMinutes}m` : 'Not yet verified'
+  );
   const safeAirports = escapeHtml(item.impactedAirports.join(', ') || 'Global routing');
   const safeDirective = escapeHtml(
     item.recommendedAction || 'Monitor ATC restrictions and execute station diversion plans.'
@@ -332,15 +378,15 @@ Dispatched automatically by SkyAlert Company Data-Protected Line
     <div class="metrics">
       <div>
         <div class="metric-label">Delayed Flights</div>
-        <div class="metric-value" style="color: #f59e0b;">~${safeDelayed}</div>
+        <div class="metric-value" style="color: #f59e0b; font-size: 14px;">${safeDelayed}</div>
       </div>
       <div>
         <div class="metric-label">Cancellations</div>
-        <div class="metric-value" style="color: #ef4444;">~${safeCancelled}</div>
+        <div class="metric-value" style="color: #ef4444; font-size: 14px;">${safeCancelled}</div>
       </div>
       <div>
         <div class="metric-label">Average Delay</div>
-        <div class="metric-value" style="color: #06b6d4;">+${safeAvgDelay}m</div>
+        <div class="metric-value" style="color: #06b6d4; font-size: 14px;">${safeAvgDelay}</div>
       </div>
       <div>
         <div class="metric-label">Impacted Hubs</div>
